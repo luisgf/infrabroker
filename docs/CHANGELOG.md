@@ -1,5 +1,28 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+- **The single-instance posture is now enforced on the host (#859)** — the
+  signer and the control plane were documented as single-instance, but nothing
+  stopped a second process started against the same `state_db` and
+  `audit_log` (a second unit, a manual run, a container overlapping its
+  predecessor on the same volume). Both copies ran and silently split their
+  state: a freeze applied through one was unknown to the other, so the kill
+  switch failed open; an approval consumed on one could be issued again by the
+  other; and both appended to one audit hash chain with independent sequence
+  numbers. Each service now takes an exclusive, non-blocking `flock` on a
+  hidden sidecar next to its audit log and its state db (`.audit.log.lock`,
+  `.state.db.lock`), and a second process exits at startup with an error that
+  names the lock file and the holder's pid. Any locking error refuses startup
+  (fail-closed). The kernel releases the lock when the process exits, crash
+  included. **Upgrade note:** a redeploy that starts the new process before
+  the old one has stopped, on the same files, now fails until the old one is
+  gone. Instances on separate hosts with separate files are not detected;
+  that remains the HA work in #293. The broker's audit log is not locked yet,
+  because each stdio MCP client starts its own broker (#860). See docs/HA.md,
+  "Singleton assumptions".
+
 ## [v3.2.0] - 2026-11-18
 
 Fifth security audit pass, shipped together with the four passes merged since

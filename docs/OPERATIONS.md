@@ -70,6 +70,29 @@ is **one instance per service**. [HA.md](HA.md) is the full inventory of what
 would break under replication and what is deliberately accepted; THREAT_MODEL.md
 gap #5 is the short version.
 
+**One instance per service is enforced on the host.** The signer and the control
+plane lock a hidden sidecar next to their audit log and their `state_db`
+(`.audit.log.lock`, `.state.db.lock` — `flock`, exclusive, non-blocking). A second
+copy started against the same files exits at startup with an error such as
+`instance lock /var/lib/infrabroker/signer/.state.db.lock is held by another
+instance (pid 1234): another process is already running against …`. Stop the
+other process (or give the new one its own files); do not delete the sidecar to
+"clear" it — the lock is the kernel's, not the file's, and it is released the
+moment the holder exits, crash included. Consequences:
+
+- **Upgrades and redeploys must stop the old process before starting the new
+  one** on the same files. `systemctl restart` already does; a blue/green or
+  rolling update that overlaps two containers on one volume now fails the new
+  one until the old one is gone (set the orchestrator to recreate, not surge).
+- **Not caught:** two instances on separate hosts with separate files (the state
+  still splits — that is the HA work tracked in
+  [#293](https://github.com/luisgf/infrabroker/issues/293)); files shared over
+  NFS/SMB, where `flock` is not reliable; and the broker, whose audit log is not
+  locked because every stdio MCP client starts its own broker
+  ([#860](https://github.com/luisgf/infrabroker/issues/860)).
+- The sidecar is a dot-file so it never matches the `audit.log*` glob a log
+  shipper follows, and it needs no backup.
+
 **What survives a restart:** with `state_db` set (signer and control plane),
 runtime grants/waivers and pending or approved-but-uncollected approvals are
 persisted (SQLite, write-through) and restored at startup. Live SSH sessions

@@ -661,7 +661,9 @@ func openAuditLog(cfg *Config) (*audit.Log, *redact.Redactor, error) {
 	if len(seed) < ed25519.SeedSize {
 		return nil, nil, fmt.Errorf("audit key too short")
 	}
-	al, err := audit.Open(cfg.AuditLog, ed25519.NewKeyFromSeed(seed[:ed25519.SeedSize]))
+	// Unlocked: several stdio brokers may share one audit_log today (#860); the
+	// signer and the control plane open theirs exclusively (#859).
+	al, err := audit.OpenUnlocked(cfg.AuditLog, ed25519.NewKeyFromSeed(seed[:ed25519.SeedSize]))
 	if err != nil {
 		return nil, nil, err
 	}

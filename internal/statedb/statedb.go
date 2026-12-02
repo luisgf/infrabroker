@@ -12,9 +12,12 @@ package statedb
 
 import (
 	"database/sql"
+	"database/sql/driver"
 	"fmt"
 
-	_ "modernc.org/sqlite" // registers the "sqlite" database/sql driver
+	"modernc.org/sqlite"
+
+	"github.com/luisgf/infrabroker/internal/instancelock"
 )
 
 // Consumers report best-effort persistence failures on the shared
@@ -32,11 +35,27 @@ import (
 // The connection pool is capped at one connection: every consumer mutates
 // under its own mutex (single writer), and a single connection sidesteps
 // SQLITE_BUSY between concurrent readers and the writer.
+//
+// Single instance: before touching the database, Open takes the exclusive
+// instance lock on the ".<name>.lock" sidecar (see package instancelock). A
+// second Open of the same database — from another process, or from this one
+// while the first handle is still open — is refused, because two owners would
+// each keep their own in-memory source of truth and silently split freezes,
+// grants and approvals. The lock is released by Close on the returned *sql.DB (and by
+// process exit); a failed Open releases it before returning.
 func Open(path string, migrations []string) (*sql.DB, error) {
-	db, err := sql.Open("sqlite", path)
+	lock, err := instancelock.Acquire(path)
 	if err != nil {
+		return nil, fmt.Errorf("statedb: %w", err)
+	}
+	inner, err := sqlite.NewConnector(path)
+	if err != nil {
+		lock.Release()
 		return nil, fmt.Errorf("statedb: open %s: %w", path, err)
 	}
+	// From here on db.Close releases the lock (database/sql closes a connector
+	// that implements io.Closer), including on every error path below.
+	db := sql.OpenDB(&lockedConnector{Connector: inner, lock: lock})
 	db.SetMaxOpenConns(1)
 
 	for _, pragma := range []string{
@@ -84,3 +103,12 @@ func Open(path string, migrations []string) (*sql.DB, error) {
 	}
 	return db, nil
 }
+
+// lockedConnector ties the instance lock's lifetime to the *sql.DB: DB.Close
+// calls Close here after closing the pooled connections.
+type lockedConnector struct {
+	driver.Connector
+	lock *instancelock.Lock
+}
+
+func (c *lockedConnector) Close() error { return c.lock.Release() }
