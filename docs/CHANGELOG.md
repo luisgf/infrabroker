@@ -1,5 +1,16 @@
 # Changelog
 
+## [Unreleased]
+
+### Fixed
+- **The release job no longer runs a floating privileged binfmt image (#836)** —
+  `docker/setup-qemu-action` was pinned by commit, but its default input pulled
+  `tonistiigi/binfmt:latest` and ran it privileged inside the job that holds
+  `contents: write`, `packages: write` and the ghcr login, so every release
+  trusted whatever that tag pointed to at push time. The step is gone: the
+  image only copies the prebuilt per-arch binaries (no `RUN`), so the
+  multi-arch build executes nothing foreign and never needed emulation.
+
 ## [v3.2.0] - 2026-11-18
 
 Fifth security audit pass, shipped together with the four passes merged since
