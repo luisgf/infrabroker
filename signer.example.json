@@ -170,8 +170,9 @@
   },
 
   // OPTIONAL end-user OIDC re-validation (#143). Mirror the infrabroker serve-mcp-http
-  // frontend's "oauth" block: the audience MUST equal the frontend's resource_url
-  // (the token's aud names the frontend, not the signer), and issuer / user_claim
+  // frontend's "oauth" block: the audience MUST equal the frontend's oauth.audience
+  // (the token's aud names the frontend, not the signer: often its resource_url, but
+  // the API app's client id on Microsoft Entra ID), and issuer / user_claim
   // / groups_claim SHOULD match so the signer derives the same identity and groups
   // the frontend did. If the frontend asserts groups you MUST set groups_claim
   // here — otherwise a gated caller's requests that carry groups are DENIED (the

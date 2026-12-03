@@ -1632,6 +1632,182 @@ host's name goes into the ASP tenant's egress allowlist. Reproducible without
 ASP: `lab/run_asp_oidc_lab.sh` (a toy issuer minting an ASP-shaped token,
 `groups` included, against the real HTTP frontend with `groups_claim` set).
 
+### Identity provider: Microsoft Entra ID
+
+The HTTP frontend and the signer's `end_user_oidc` work with Microsoft Entra ID
+(formerly Azure AD) as the OIDC issuer, for **humans** (an MCP client, authorization
+code + PKCE) and **AI agents** (one OAuth2 client_credentials app per agent) on the
+same frontend. No infrabroker change is needed. This is directory configuration,
+and Entra's defaults differ from Keycloak's in ways that matter. The recipe below
+was verified end to end: Entra tokens against the real `serve-mcp-http` frontend and
+signer, a certificate issued and a command run on a host the identity's group may
+reach, and a host outside that group denied by the signer.
+
+#### What to create in Entra ID
+
+| Object | Purpose | Key settings |
+|---|---|---|
+| **API app registration** (e.g. `infrabroker-mcp`) + its service principal | The resource server: the tokens infrabroker accepts are issued for it | `requestedAccessTokenVersion: 2`; delegated scope `mcp.tools`; app role `Agent.Access` (member type *Application*); `groupMembershipClaims: "SecurityGroup"`; service principal `appRoleAssignmentRequired: true` |
+| **MCP client app registration** (e.g. `infrabroker-mcp-client`) | The public client the humans' MCP client signs in with | Public client (no secret), redirect URIs `http://localhost` and `http://localhost/callback`; listed in the API's `preAuthorizedApplications` for `mcp.tools` (no consent prompt) |
+| **One app registration per agent** (e.g. `infrabroker-agent-ci`) | The agent's own identity (client_credentials) | Assigned the API's `Agent.Access` app role; its service principal is a member of the RBAC groups it may use; a client secret or certificate kept in the agent's secret store |
+| **Security groups** (one per host group) | Per-user RBAC: the `groups` of each host in `signer.json` | Users and agent service principals are members |
+| **Assignments** on the API's enterprise app | Who may obtain a token at all | Each human (or, with Entra ID P1, a group) assigned; each agent via its `Agent.Access` assignment |
+
+With `appRoleAssignmentRequired` set, Entra refuses to issue a token to anyone not
+assigned (`AADSTS50105` for a user, `AADSTS501051` for an agent). The pre-authorized
+client therefore does not open the API to the whole tenant.
+
+```bash
+TENANT=$(az account show --query tenantId -o tsv)
+
+# 1. API app: v2 tokens, scope mcp.tools, app role Agent.Access, groups claim
+API=$(az ad app create --display-name infrabroker-mcp --sign-in-audience AzureADMyOrg --query appId -o tsv)
+API_OBJ=$(az ad app show --id "$API" --query id -o tsv)
+SCOPE_ID=$(uuidgen); ROLE_ID=$(uuidgen)
+az rest --method PATCH --uri "https://graph.microsoft.com/v1.0/applications/$API_OBJ" \
+  --headers Content-Type=application/json --body "{
+  \"identifierUris\": [\"api://$API\"],
+  \"groupMembershipClaims\": \"SecurityGroup\",
+  \"api\": {\"requestedAccessTokenVersion\": 2, \"oauth2PermissionScopes\": [{
+    \"id\": \"$SCOPE_ID\", \"value\": \"mcp.tools\", \"type\": \"User\", \"isEnabled\": true,
+    \"adminConsentDisplayName\": \"Use infrabroker MCP tools\",
+    \"adminConsentDescription\": \"Call the infrabroker MCP frontend on behalf of the signed-in user.\"}]},
+  \"appRoles\": [{\"id\": \"$ROLE_ID\", \"value\": \"Agent.Access\", \"isEnabled\": true,
+    \"allowedMemberTypes\": [\"Application\"], \"displayName\": \"infrabroker agent access\",
+    \"description\": \"Lets an AI agent obtain tokens for the infrabroker MCP frontend.\"}]}"
+API_SP=$(az ad sp create --id "$API" --query id -o tsv)
+az rest --method PATCH --uri "https://graph.microsoft.com/v1.0/servicePrincipals/$API_SP" \
+  --headers Content-Type=application/json --body '{"appRoleAssignmentRequired": true}'
+
+# 2. MCP client app (public, PKCE), pre-authorized on the scope
+CLIENT=$(az ad app create --display-name infrabroker-mcp-client --sign-in-audience AzureADMyOrg \
+  --is-fallback-public-client true \
+  --public-client-redirect-uris http://localhost http://localhost/callback --query appId -o tsv)
+az ad sp create --id "$CLIENT" >/dev/null
+az rest --method PATCH --uri "https://graph.microsoft.com/v1.0/applications/$API_OBJ" \
+  --headers Content-Type=application/json \
+  --body "{\"api\":{\"preAuthorizedApplications\":[{\"appId\":\"$CLIENT\",\"delegatedPermissionIds\":[\"$SCOPE_ID\"]}]}}"
+
+# 3. A human: assign to the API (default access) and add to an RBAC group
+GROUP=$(az ad group create --display-name infrabroker-prod-web --mail-nickname infrabroker-prod-web --query id -o tsv)
+USER=$(az ad user show --id alice@example.com --query id -o tsv)
+az ad group member add --group "$GROUP" --member-id "$USER"
+az rest --method POST --uri "https://graph.microsoft.com/v1.0/servicePrincipals/$API_SP/appRoleAssignedTo" \
+  --headers Content-Type=application/json \
+  --body "{\"principalId\":\"$USER\",\"resourceId\":\"$API_SP\",\"appRoleId\":\"00000000-0000-0000-0000-000000000000\"}"
+
+# 4. An agent: its own app, the Agent.Access role, group membership, a secret
+AGENT=$(az ad app create --display-name infrabroker-agent-ci --sign-in-audience AzureADMyOrg --query appId -o tsv)
+AGENT_SP=$(az ad sp create --id "$AGENT" --query id -o tsv)
+az rest --method POST --uri "https://graph.microsoft.com/v1.0/servicePrincipals/$API_SP/appRoleAssignedTo" \
+  --headers Content-Type=application/json \
+  --body "{\"principalId\":\"$AGENT_SP\",\"resourceId\":\"$API_SP\",\"appRoleId\":\"$ROLE_ID\"}"
+az ad group member add --group "$GROUP" --member-id "$AGENT_SP"
+az ad app credential reset --id "$AGENT" --years 1   # store the secret in the agent's secret store
+```
+
+#### infrabroker configuration
+
+`config.json` (the `serve-mcp-http` frontend):
+
+```jsonc
+"resource_url": "https://infrabroker.example.com/",
+"oauth": {
+  "issuer":   "https://login.microsoftonline.com/<tenant-id>/v2.0",
+  "audience": "<API app (client) id>",       // NOT resource_url: see below
+  "user_claim":   "oid",
+  "groups_claim": "groups",
+  "max_token_age_seconds": 5400,
+  "clock_skew_seconds": 60
+}
+```
+
+`signer.json`: the same block as `end_user_oidc`, and
+`"require_verified_end_user": true` on the HTTP frontend's caller CN, so the signer
+re-derives the identity and the groups from the verified Entra token
+([THREAT_MODEL §2](THREAT_MODEL.md)). Each host's `groups` names the **object ids**
+of Entra groups, not their display names:
+
+```jsonc
+"callers": {
+  "broker-entra": { "allowed_groups": ["<group-object-id>"], "require_verified_end_user": true }
+},
+"hosts": {
+  "web01": { "principal": "host:web01", "groups": ["<group-object-id>"], ... }
+}
+```
+
+Why these values:
+
+- **`issuer` ends in `/v2.0`, and the API app requests v2 tokens.** With the default
+  (v1) tokens the `iss` is `https://sts.windows.net/<tenant-id>/`, which does not
+  match the v2 discovery document, and every token is rejected (`id token issued by
+  a different provider`).
+- **`audience` is the API app's client id.** A v2 access token's `aud` is the
+  resource's application id, not its `api://` URI and not `resource_url`. This holds
+  for `end_user_oidc.audience` too: it must equal the frontend's `oauth.audience`,
+  which on other IdPs is often `resource_url`, but not on Entra.
+- **`user_claim: "oid"`.** It is the only stable, immutable claim present in both
+  human and agent tokens. `sub` is pairwise per application. `preferred_username` is
+  absent from app-only tokens and is mutable. `azp` is the *client* id: every human
+  signing in through the same MCP client would collapse into one identity, the same
+  trap as Keycloak's `azp` above. The audit log, the certificate KeyID (`user=`) and
+  freezes therefore carry a GUID. Resolve it with `az ad user show --id <oid>` or
+  `az ad sp show --id <oid>`.
+- **`max_token_age_seconds: 5400`.** Entra access tokens live 60–90 minutes
+  (randomized). A 3600-second bound rejects tokens that are still valid.
+- **No `required_scopes`.** App-only (client_credentials) tokens carry `roles`, never
+  `scp`, so requiring `mcp.tools` would reject every agent. Who may obtain a token at
+  all is already gated by `appRoleAssignmentRequired`. On a humans-only frontend,
+  note that Entra emits `scp` as one space-separated string and the verifier reads a
+  string `scp` as a single value, so `required_scopes` matches only when the token
+  carries exactly one scope of this API.
+
+#### The MCP client (humans)
+
+Entra does not support OAuth dynamic client registration. Configure the MCP client
+with the **pre-registered client id** of the MCP client app, and with the scope
+**`api://<API app id>/mcp.tools`** (add `offline_access` for a refresh token). The
+scope must be given explicitly. The Protected Resource Metadata advertises
+`scopes_supported` only from `required_scopes`, which is empty here. A client that
+requests no scope gets a Microsoft Graph token, which the frontend rejects with 401.
+The redirect URI `http://localhost` matches any loopback port, as Entra allows for
+public clients.
+
+The **device code** flow is blocked by Entra *security defaults*
+(`AADSTS530035`) and by many Conditional Access baselines. Use an MCP client that
+does authorization code + PKCE in a browser.
+
+#### Agents (client_credentials)
+
+```bash
+curl -s https://login.microsoftonline.com/<tenant-id>/oauth2/v2.0/token \
+  -d grant_type=client_credentials -d client_id=<agent app id> \
+  --data-urlencode client_secret@<file> \
+  -d scope=api://<API app id>/.default
+```
+
+The token's `oid` is the agent's service-principal object id (the audit identity).
+`azp` is its client id, `roles` is `["Agent.Access"]`, and `groups` lists the
+groups its service principal belongs to. Prefer a certificate credential (or, for an
+agent running in Azure, a managed identity / workload identity federation) over a
+client secret.
+
+#### Failure modes and revocation
+
+- **No groups, no access.** With `groups_claim` set the verifier is fail-closed. A
+  user or agent in no security group gets a token without the `groups` claim, and
+  the frontend answers 401 (`groups claim "groups" absent`).
+- **Group overage.** A token for a user in more than 200 groups carries no `groups`
+  claim (Entra emits a Graph link instead), so the user is rejected (401, fail-closed).
+  If that happens, set `groupMembershipClaims` to `"ApplicationGroup"` to emit only
+  the groups assigned to the enterprise app (group assignment needs Entra ID P1).
+- **Revocation.** Remove the app-role assignment or disable the user or the agent's
+  service principal. No new token is issued from that moment, but a token already
+  issued stays valid until its `exp` (at most about 90 minutes). For an immediate
+  stop, also freeze the identity (`oid`) with the kill switch. Group changes take
+  effect on the next token.
+
 ---
 
 ## 7. Monitoring
