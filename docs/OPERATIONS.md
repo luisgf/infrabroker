@@ -70,9 +70,10 @@ is **one instance per service**. [HA.md](HA.md) is the full inventory of what
 would break under replication and what is deliberately accepted; THREAT_MODEL.md
 gap #5 is the short version.
 
-**One instance per service is enforced on the host.** The signer and the control
-plane lock a hidden sidecar next to their audit log and their `state_db`
-(`.audit.log.lock`, `.state.db.lock` — `flock`, exclusive, non-blocking). A second
+**One instance per service is enforced on the host.** The signer, the control
+plane and the broker lock a hidden sidecar next to their audit log, and the
+signer and control plane also next to their `state_db` (`.audit.log.lock`,
+`.state.db.lock` — `flock`, exclusive, non-blocking). A second
 copy started against the same files exits at startup with an error such as
 `instance lock /var/lib/infrabroker/signer/.state.db.lock is held by another
 instance (pid 1234): another process is already running against …`. Stop the
@@ -84,12 +85,16 @@ moment the holder exits, crash included. Consequences:
   one** on the same files. `systemctl restart` already does; a blue/green or
   rolling update that overlaps two containers on one volume now fails the new
   one until the old one is gone (set the orchestrator to recreate, not surge).
+- **One stdio broker per `audit_log`.** Every MCP client starts its own
+  `infrabroker serve-mcp`, so two clients (or two sessions of one client) on the
+  same config now leave the second without the infrabroker tools: its broker
+  exits with the lock error. Give each its own config whose `audit_log` differs
+  (the `audit_key` may be shared; each file is its own verifiable chain)
+  ([#860](https://github.com/luisgf/infrabroker/issues/860)).
 - **Not caught:** two instances on separate hosts with separate files (the state
   still splits — that is the HA work tracked in
-  [#293](https://github.com/luisgf/infrabroker/issues/293)); files shared over
-  NFS/SMB, where `flock` is not reliable; and the broker, whose audit log is not
-  locked because every stdio MCP client starts its own broker
-  ([#860](https://github.com/luisgf/infrabroker/issues/860)).
+  [#293](https://github.com/luisgf/infrabroker/issues/293)), and files shared
+  over NFS/SMB, where `flock` is not reliable.
 - The sidecar is a dot-file so it never matches the `audit.log*` glob a log
   shipper follows, and it needs no backup.
 

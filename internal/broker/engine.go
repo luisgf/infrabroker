@@ -661,9 +661,10 @@ func openAuditLog(cfg *Config) (*audit.Log, *redact.Redactor, error) {
 	if len(seed) < ed25519.SeedSize {
 		return nil, nil, fmt.Errorf("audit key too short")
 	}
-	// Unlocked: several stdio brokers may share one audit_log today (#860); the
-	// signer and the control plane open theirs exclusively (#859).
-	al, err := audit.OpenUnlocked(cfg.AuditLog, ed25519.NewKeyFromSeed(seed[:ed25519.SeedSize]))
+	// Exclusive (#859, #860): a second broker on the same audit_log — e.g. a
+	// second stdio MCP client started on one config — is refused rather than
+	// interleaving its own seq/prev_hash into this chain.
+	al, err := audit.Open(cfg.AuditLog, ed25519.NewKeyFromSeed(seed[:ed25519.SeedSize]))
 	if err != nil {
 		return nil, nil, err
 	}
@@ -672,6 +673,7 @@ func openAuditLog(cfg *Config) (*audit.Log, *redact.Redactor, error) {
 	// block; a zero-rule config (disable_defaults, no patterns) opts out.
 	redactor, err = redact.New(cfg.Redact)
 	if err != nil {
+		al.Close() // release the single-writer lock with the handle
 		return nil, nil, fmt.Errorf("compiling redact config: %w", err)
 	}
 	if redactor != nil {

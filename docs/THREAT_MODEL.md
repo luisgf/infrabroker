@@ -441,10 +441,11 @@ Sessions, approvals, grants, freezes, behavior baselines and rate-limit buckets
 live in process memory — in all three processes, the signer included. Running
 multiple broker, control-plane **or signer** replicas would split this state.
 Horizontal scaling requires externalizing it (e.g. Redis with TTL).
-- **Enforcement (local only, #859):** the signer and the control plane hold an
-  exclusive `flock` on a sidecar of their `audit_log` and `state_db`, so a
-  second process on the same host and files refuses to start instead of
-  splitting freezes, approvals and the audit chain. Instances on separate hosts
+- **Enforcement (local only, #859, #860):** the signer, the control plane and
+  the broker hold an exclusive `flock` on a sidecar of their `audit_log` (and,
+  for the first two, their `state_db`), so a second process on the same host
+  and files refuses to start instead of splitting freezes, approvals and the
+  audit chain. Instances on separate hosts
   with separate files are not detected (see [HA.md](HA.md#singleton-assumptions)).
 - **Decided degradation for the budget layers (#295, #297):** the per-CN
   `sign_rate_limit_per_min` and the control plane's per-subject

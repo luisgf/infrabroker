@@ -242,22 +242,6 @@ func Open(path string, signKey ed25519.PrivateKey) (*Log, error) {
 	if err != nil {
 		return nil, fmt.Errorf("opening audit log: %w", err)
 	}
-	return open(path, signKey, lock)
-}
-
-// OpenUnlocked is Open without the single-writer lock. It exists only for the
-// broker: its stdio frontend (`infrabroker serve-mcp`) is started by each MCP
-// client against one config, so several broker processes share an audit_log
-// today, and refusing the second would break that setup. Whether to lock it or
-// give each process its own chain is an open decision (#860). Every other
-// writer uses Open.
-func OpenUnlocked(path string, signKey ed25519.PrivateKey) (*Log, error) {
-	return open(path, signKey, nil)
-}
-
-// open builds the Log; lock (nil for OpenUnlocked) is released on failure and
-// by Close.
-func open(path string, signKey ed25519.PrivateKey, lock *instancelock.Lock) (*Log, error) {
 	l := &Log{
 		path:        path,
 		lock:        lock,

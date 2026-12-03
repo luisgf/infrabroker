@@ -994,22 +994,3 @@ func TestFailedOpenReleasesLock(t *testing.T) {
 	}
 	lk.Release()
 }
-
-// TestOpenUnlockedTakesNoLock pins the broker's opener (#860): it neither
-// takes nor contends for the single-writer lock.
-func TestOpenUnlockedTakesNoLock(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "audit.log")
-	l, err := OpenUnlocked(path, testKey())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer l.Close()
-	if _, err := os.Stat(instancelock.PathFor(path)); !os.IsNotExist(err) {
-		t.Errorf("OpenUnlocked must not create the lock sidecar: %v", err)
-	}
-	l2, err := Open(path, testKey())
-	if err != nil {
-		t.Fatalf("an unlocked writer does not hold the lock: %v", err)
-	}
-	l2.Close()
-}

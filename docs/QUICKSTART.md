@@ -108,6 +108,12 @@ Restart the client. On startup the broker logs
 `mcp-broker (stdio) ready; 1 hosts configured` (and a one-line **PEM CA lab-use**
 warning — expected in local mode).
 
+One broker per audit log: the broker holds an exclusive lock on its
+`audit_log`, so a second client or session started with the **same** config
+gets no infrabroker tools, and its broker logs `instance lock … is held by
+another instance`. To run two at once, give each a copy of the config with its
+own `audit_log` (the `audit_key` can be shared).
+
 ## 6. Run your first command
 
 Ask the agent to use the tools:

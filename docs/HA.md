@@ -59,14 +59,15 @@ startup (see [Singleton assumptions](#singleton-assumptions)).
 ### Singleton assumptions
 
 There is **no leader election** and no cross-host coordination. What exists
-(#859) is a **local "already running" guard** on the two stateful services: at
-startup the signer and the control plane take an exclusive, non-blocking `flock`
-on a dot-file sidecar next to each file they own — `.<name>.lock` beside the
-`audit_log` (always) and beside the `state_db` (when set). A second process
-pointed at the same files fails fast with an error that names the lock file,
-instead of silently splitting freezes, grants and approvals (a freeze on one
-unknown to the other; an approval consumable on both) and interleaving two hash
-chains into one audit log. The kernel releases the lock when the process exits,
+(#859, #860) is a **local "already running" guard** on every process that owns
+a file: at startup the signer, the control plane and the broker take an
+exclusive, non-blocking `flock` on a dot-file sidecar next to each file they
+own — `.<name>.lock` beside the `audit_log` (all three) and beside the
+`state_db` (signer and control plane, when set). A second process pointed at
+the same files fails fast with an error that names the lock file, instead of
+silently splitting freezes, grants and approvals (a freeze on one unknown to
+the other; an approval consumable on both) and interleaving two hash chains
+into one audit log. The kernel releases the lock when the process exits,
 so a crash leaves no stale lock; the leftover sidecar is harmless.
 
 What it catches and what it does not:
@@ -77,7 +78,7 @@ What it catches and what it does not:
 | The same file under another spelling (relative path, symlinked directory) | **Yes** — the lock is keyed on the resolved path |
 | Two instances on **separate hosts** with their own files | **No** — nothing is shared, so nothing collides; the state still splits. This is the replication problem itself ([#293](https://github.com/luisgf/infrabroker/issues/293)) |
 | Two hosts sharing the files over a **network filesystem** | **Not guaranteed** — `flock` coherence over NFS/SMB varies; do not rely on it |
-| The **broker** | **No** — it has no `state_db`, and its audit log is opened without the lock: each MCP client starts its own stdio `serve-mcp` broker against one config, so several broker processes share an `audit_log` today (their chains interleave). Lock it, or give each process its own chain: an open decision, [#860](https://github.com/luisgf/infrabroker/issues/860) |
+| Two **brokers** on one `audit_log` — including two stdio `serve-mcp` processes that two MCP clients (or two sessions of one client) start from the same config | **Yes** — the second refuses to start; give each its own config with its own `audit_log` ([#860](https://github.com/luisgf/infrabroker/issues/860)) |
 
 The background goroutines (session reaper, revocation poll, grant purge, config
 watchers) are per-process and harmless to run N times — but several enforce
