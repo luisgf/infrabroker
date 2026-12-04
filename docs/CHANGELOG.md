@@ -3,6 +3,21 @@
 ## [Unreleased]
 
 ### Added
+- **Post-quantum SSH key exchange: audited per hop, and enforceable per host
+  (#864)** — the broker already offered the hybrid `mlkem768x25519-sha256`
+  first, but against an sshd without it (anything older than OpenSSH 9.9) it
+  fell back to a classical key exchange without saying so. The `executed` and
+  `session_open` records in the broker audit log now carry `ssh_kex`, the key
+  exchange negotiated with each hop in chain order, so operators can find the
+  hosts whose traffic is still exposed to record-now-decrypt-later. A new
+  per-host `require_pq_kex` (in `signer.json`, or the broker's `config.json` in
+  local mode; off by default) makes the broker offer only the hybrid and fail
+  the connection instead of downgrading. It is sent to the broker in
+  `/v1/hosts` and forwarded by the control plane, so both must be at least as
+  new as the signer for it to take effect. Changing it invalidates the host's
+  open sessions at their next command, like a route change. OPERATIONS.md
+  covers enabling it and warns against pinning an
+  `ssh-mldsa44-ed25519@openssh.com` host key, which the broker cannot parse.
 - **The single-instance posture is now enforced on the host (#859, #860)** —
   the signer and the control plane were documented as single-instance, but
   nothing stopped a second process started against the same `state_db` and

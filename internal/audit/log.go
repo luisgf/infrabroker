@@ -164,6 +164,13 @@ type Entry struct {
 	Elevation string `json:"elevation,omitempty"` // e.g. "sudo:root" or "sudo:deploy"
 	PTY       bool   `json:"pty,omitempty"`       // true if PTY was used
 
+	// SSHKex records the SSH key exchange the broker negotiated with each hop,
+	// comma-separated in chain order (bastions first, the target last), e.g.
+	// "mlkem768x25519-sha256" or "curve25519-sha256,mlkem768x25519-sha256".
+	// It shows which connections were protected by the post-quantum hybrid
+	// (#864). Empty when no SSH connection was made.
+	SSHKex string `json:"ssh_kex,omitempty"`
+
 	// AI-action firewall: command policy decision traceability.
 	PolicyRule string `json:"policy_rule,omitempty"` // command_policy rule that matched
 	DryRun     bool   `json:"dry_run,omitempty"`     // true if this was a simulation (not executed)

@@ -245,6 +245,12 @@ type HostPolicy struct {
 	User    string `json:"user"`           // remote SSH account
 	HostKey string `json:"host_key"`       // authorized_keys line for the host key
 	Jump    string `json:"jump,omitempty"` // logical name of the preceding bastion
+	// RequirePQKex makes the broker accept only the post-quantum hybrid key
+	// exchange (mlkem768x25519-sha256) when it connects to this host, failing
+	// the connection instead of falling back to a classical one. Needs OpenSSH
+	// >= 9.9 on the host. Per hop: set it on a bastion to cover the bastion
+	// hop too. Off by default (#864).
+	RequirePQKex bool `json:"require_pq_kex,omitempty"`
 
 	// Issuance policy — internal, never exposed to the broker.
 	Principal      string        `json:"principal"`

@@ -203,6 +203,9 @@ type WireHostInfo struct {
 	User    string `json:"user"`
 	HostKey string `json:"host_key"`
 	Jump    string `json:"jump,omitempty"`
+	// RequirePQKex: the broker must negotiate the post-quantum hybrid key
+	// exchange with this host or fail the connection (#864).
+	RequirePQKex bool `json:"require_pq_kex,omitempty"`
 	// Capabilities: tells the broker (and the model) which operations are allowed.
 	AllowSudo         bool `json:"allow_sudo,omitempty"`
 	AllowPTY          bool `json:"allow_pty,omitempty"`
@@ -222,6 +225,7 @@ type HostInfo struct {
 	User              string
 	HostKey           string
 	Jump              string
+	RequirePQKex      bool
 	AllowSudo         bool
 	AllowPTY          bool
 	AllowFileTransfer bool
@@ -511,6 +515,7 @@ func (r *Remote) FetchHosts(ctx context.Context, onBehalfOf string) (map[string]
 			User:              h.User,
 			HostKey:           h.HostKey,
 			Jump:              h.Jump,
+			RequirePQKex:      h.RequirePQKex,
 			AllowSudo:         h.AllowSudo,
 			AllowPTY:          h.AllowPTY,
 			AllowFileTransfer: h.AllowFileTransfer,

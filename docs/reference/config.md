@@ -76,6 +76,7 @@ Every configuration field, extracted from the Go structs (field · JSON key · t
 | `principal` | `string` |  |
 | `host_key` | `string` |  |
 | `jump` | `string` |  |
+| `require_pq_kex` | `bool` | RequirePQKex accepts only the post-quantum hybrid key exchange (mlkem768x25519-sha256) when connecting to this host, failing the connection instead of falling back to a classical one. Needs OpenSSH >= 9.9 on the host. Per hop: set it on a bastion to cover the bastion hop too. Off by default. LOCAL mode only; in remote mode it is set in signer.json (#864). |
 | `source_address` | `string` | SourceAddress: per-host override of the global value for THIS host's cert. LOCAL mode only. |
 | `allow_sudo` | `bool` | Elevation (NOPASSWD) — local mode. |
 | `allowed_sudo_users` | `[]string` |  |
@@ -203,6 +204,7 @@ Every configuration field, extracted from the Go structs (field · JSON key · t
 | `user` | `string` | remote SSH account |
 | `host_key` | `string` | authorized_keys line for the host key |
 | `jump` | `string` | logical name of the preceding bastion |
+| `require_pq_kex` | `bool` | RequirePQKex makes the broker accept only the post-quantum hybrid key exchange (mlkem768x25519-sha256) when it connects to this host, failing the connection instead of falling back to a classical one. Needs OpenSSH >= 9.9 on the host. Per hop: set it on a bastion to cover the bastion hop too. Off by default (#864). |
 | `principal` | `string` | Issuance policy — internal, never exposed to the broker. |
 | `source_address` | `string` |  |
 | `max_ttl_seconds` | `int` |  |

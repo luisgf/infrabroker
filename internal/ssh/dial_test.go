@@ -52,6 +52,14 @@ func silentListener(t *testing.T) (addr string, closed <-chan struct{}) {
 // channels so it can act as a bastion. It returns its address and host key.
 func testSSHServer(t *testing.T, execSleep time.Duration) (string, ssh.PublicKey) {
 	t.Helper()
+	return testSSHServerKex(t, execSleep, nil)
+}
+
+// testSSHServerKex is testSSHServer restricted to the key exchanges in kex
+// (nil keeps x/crypto's defaults), to stand in for an sshd that lacks the
+// post-quantum hybrid (#864).
+func testSSHServerKex(t *testing.T, execSleep time.Duration, kex []string) (string, ssh.PublicKey) {
+	t.Helper()
 	_, priv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
@@ -61,6 +69,7 @@ func testSSHServer(t *testing.T, execSleep time.Duration) (string, ssh.PublicKey
 		t.Fatal(err)
 	}
 	cfg := &ssh.ServerConfig{NoClientAuth: true}
+	cfg.KeyExchanges = kex
 	cfg.AddHostKey(hostSigner)
 
 	ln, err := net.Listen("tcp", "127.0.0.1:0")

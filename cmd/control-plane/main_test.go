@@ -532,7 +532,8 @@ func TestControlPlaneForwardsHostCapabilities(t *testing.T) {
 		_ = json.NewEncoder(w).Encode(map[string]signer.WireHostInfo{
 			"web01": {
 				Addr: "10.0.0.1:22", User: "deploy", HostKey: "ssh-ed25519 AAAA", Jump: "bastion",
-				AllowSudo: true, AllowPTY: true, AllowFileTransfer: true,
+				RequirePQKex: true,
+				AllowSudo:    true, AllowPTY: true, AllowFileTransfer: true,
 			},
 		})
 	}))
@@ -559,6 +560,9 @@ func TestControlPlaneForwardsHostCapabilities(t *testing.T) {
 		{"allow_sudo", h.AllowSudo},
 		{"allow_pty", h.AllowPTY},
 		{"allow_file_transfer", h.AllowFileTransfer},
+		// Dropping it would let the broker silently downgrade to a classical
+		// key exchange behind the control plane (#864).
+		{"require_pq_kex", h.RequirePQKex},
 	} {
 		if !c.got {
 			t.Errorf("%s must be forwarded verbatim; got false", c.field)

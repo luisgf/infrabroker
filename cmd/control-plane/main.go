@@ -779,6 +779,9 @@ func (s *server) handleHosts(w http.ResponseWriter, r *http.Request) {
 	for name, h := range hosts {
 		out[name] = signer.WireHostInfo{
 			Addr: h.Addr, User: h.User, HostKey: h.HostKey, Jump: h.Jump,
+			// Dropping require_pq_kex here would silently let the broker
+			// downgrade to a classical key exchange behind the control plane.
+			RequirePQKex: h.RequirePQKex,
 			// Every capability flag must be forwarded: the broker reports them in
 			// ssh_list_servers and the tool descriptions tell the model to trust
 			// them ("allow_file_transfer=false -> DO NOT attempt file transfers").

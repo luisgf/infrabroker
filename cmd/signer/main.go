@@ -1287,6 +1287,7 @@ func (s *server) handleHosts(w http.ResponseWriter, r *http.Request) {
 			User:              hp.User,
 			HostKey:           hp.HostKey,
 			Jump:              hp.Jump,
+			RequirePQKex:      hp.RequirePQKex,
 			AllowSudo:         hp.AllowSudo,
 			AllowPTY:          hp.AllowPTY,
 			AllowFileTransfer: hp.AllowFileTransfer,

@@ -170,6 +170,7 @@ JSON object mapping host name → host info object.
 | `user` | string | SSH account on the remote host. |
 | `host_key` | string | Pinned host key in `authorized_keys` format. No TOFU — the broker rejects any key that does not match. |
 | `jump` | string | Logical name of the bastion host to use as ProxyJump. Empty if the host is direct. |
+| `require_pq_kex` | bool | The broker must negotiate the post-quantum hybrid key exchange (`mlkem768x25519-sha256`) with this host and fails the connection otherwise. Omitted when false (#864). |
 | `allow_sudo` | bool | Whether NOPASSWD sudo elevation is allowed on this host. |
 | `allow_pty` | bool | Whether PTY allocation is allowed on this host. |
 | `allow_file_transfer` | bool | Whether the file-transfer tools (`ssh_put_file` / `ssh_get_file`) are allowed on this host. |
@@ -1221,6 +1222,7 @@ serial in the `Accepted certificate` log line.
 | `exit_code` | Remote process exit code (broker log only). |
 | `elevation` | Sudo target, e.g., `"sudo:root"` or `"sudo:deploy"` (omitted if no escalation). On `approval_granted` / `approval_declined` it is the elevation the command was presented to the human with (#468). |
 | `pty` | `true` if a PTY was allocated (omitted otherwise); on `approval_granted` / `approval_declined`, whether the presented command requested one (#468). |
+| `ssh_kex` | SSH key exchange the broker negotiated with each hop, comma-separated in chain order (bastions first, target last), e.g. `mlkem768x25519-sha256` (post-quantum hybrid) or `curve25519-sha256` (classical). Set on the broker's `executed` and `session_open` records and on an execution `error` after the connection was made; omitted otherwise (#864). |
 | `policy_rule` | `command_policy` rule that drove the decision (omitted if none). |
 | `dry_run` | `true` if the entry is a dry-run simulation (nothing executed). |
 | `warning` | Advisory warning, e.g. command-policy audit mode would have denied or required approval. |
