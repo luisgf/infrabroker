@@ -25,7 +25,8 @@ func k8sWireReq() signer.WireRequest {
 func TestApprovalCarriesTargetType(t *testing.T) {
 	t.Parallel()
 	path := filepath.Join(t.TempDir(), "state.db")
-	r1, err := NewRegistryDB(time.Minute, openRegistryDB(t, path))
+	db1 := openRegistryDB(t, path)
+	r1, err := NewRegistryDB(time.Minute, db1)
 	if err != nil {
 		t.Fatalf("NewRegistryDB: %v", err)
 	}
@@ -50,7 +51,9 @@ func TestApprovalCarriesTargetType(t *testing.T) {
 		t.Errorf("an SSH approval must omit target_type, got %s", js)
 	}
 
-	r2, err := NewRegistryDB(time.Minute, openRegistryDB(t, path))
+	db1.Close() // the old instance exits: its handle and instance lock go away
+	db2 := openRegistryDB(t, path)
+	r2, err := NewRegistryDB(time.Minute, db2)
 	if err != nil {
 		t.Fatalf("NewRegistryDB after restart: %v", err)
 	}

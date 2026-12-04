@@ -18,6 +18,29 @@
   open sessions at their next command, like a route change. OPERATIONS.md
   covers enabling it and warns against pinning an
   `ssh-mldsa44-ed25519@openssh.com` host key, which the broker cannot parse.
+- **The single-instance posture is now enforced on the host (#859, #860)** —
+  the signer and the control plane were documented as single-instance, but
+  nothing stopped a second process started against the same `state_db` and
+  `audit_log` (a second unit, a manual run, a container overlapping its
+  predecessor on the same volume). Both copies ran and silently split their
+  state: a freeze applied through one was unknown to the other, so the kill
+  switch failed open; an approval consumed on one could be issued again by the
+  other; and both appended to one audit hash chain with independent sequence
+  numbers. The same chain breakage hit two brokers on one audit log. The
+  signer, the control plane and the broker now take an exclusive,
+  non-blocking `flock` on a hidden sidecar next to their audit log, and the
+  first two also next to their state db (`.audit.log.lock`,
+  `.state.db.lock`). A second process exits at startup with an error that
+  names the lock file and the holder's pid. Any locking error refuses startup
+  (fail-closed). The kernel releases the lock when the process exits, crash
+  included. **Upgrade note:** a redeploy that starts the new process before
+  the old one has stopped, on the same files, now fails until the old one is
+  gone. Instances on separate hosts with separate files are not detected;
+  that remains the HA work in #293. **Stdio MCP:** each MCP client starts its
+  own `infrabroker serve-mcp`, so two clients or sessions on the same config
+  now leave the second without the infrabroker tools; give each a config with
+  its own `audit_log` (the `audit_key` can be shared). See docs/HA.md,
+  "Singleton assumptions".
 
 ### Changed
 - **Internal TLS links require a post-quantum key exchange (#865)** — the
@@ -30,6 +53,15 @@
   handshake instead. The servers are unchanged: they still prefer the hybrid
   and still accept classical third-party clients such as `curl` on
   OpenSSL < 3.5. Tests pin both halves.
+
+### Fixed
+- **The release job no longer runs a floating privileged binfmt image (#836)** —
+  `docker/setup-qemu-action` was pinned by commit, but its default input pulled
+  `tonistiigi/binfmt:latest` and ran it privileged inside the job that holds
+  `contents: write`, `packages: write` and the ghcr login, so every release
+  trusted whatever that tag pointed to at push time. The step is gone: the
+  image only copies the prebuilt per-arch binaries (no `RUN`), so the
+  multi-arch build executes nothing foreign and never needed emulation.
 
 ### Internal
 - **`gorilla/websocket` bumped for GO-2026-6278** — the WebSocket client used

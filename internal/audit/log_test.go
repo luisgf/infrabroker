@@ -13,6 +13,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/luisgf/infrabroker/internal/instancelock"
 )
 
 // expandRedactor models a redaction rule that EXPANDS its input, like the
@@ -606,7 +608,7 @@ func TestMaybeRotateAplicaRotacion(t *testing.T) {
 	}
 
 	// Check that a rotated file exists in the directory.
-	dirEntries, err := os.ReadDir(dir)
+	dirEntries, err := readLogDir(dir)
 	if err != nil {
 		t.Fatalf("ReadDir: %v", err)
 	}
@@ -679,7 +681,7 @@ func TestMaybeRotateCadenaContinuaTrasRotacion(t *testing.T) {
 	}
 
 	// Locate the rotated file.
-	dirEntries, err := os.ReadDir(dir)
+	dirEntries, err := readLogDir(dir)
 	if err != nil {
 		t.Fatalf("ReadDir: %v", err)
 	}
@@ -769,7 +771,7 @@ func TestMaybeRotateReopenFailureRecovers(t *testing.T) {
 
 	// Locate the rotated file and verify the full chain across both files: the
 	// reopen fault must not have broken or dropped the chain.
-	dirEntries, err := os.ReadDir(dir)
+	dirEntries, err := readLogDir(dir)
 	if err != nil {
 		t.Fatalf("ReadDir: %v", err)
 	}
@@ -829,7 +831,7 @@ func TestMaybeRotateDeshabilitada(t *testing.T) {
 	}
 
 	// There must be exactly one file in the directory.
-	dirEntries, _ := os.ReadDir(dir)
+	dirEntries, _ := readLogDir(dir)
 	if len(dirEntries) != 1 {
 		t.Errorf("expected 1 file, got %d (rotation should not have occurred)", len(dirEntries))
 	}
@@ -902,4 +904,93 @@ func TestFitEntryTrimsMetadataFields(t *testing.T) {
 	if n != 1 || errs != 0 {
 		t.Errorf("Verify = %d entries, %d errors; want 1, 0", n, errs)
 	}
+}
+
+// readLogDir lists dir without the audit log's instance-lock sidecar, which
+// Open creates next to the log and is not part of the chain.
+func readLogDir(dir string) ([]os.DirEntry, error) {
+	all, err := os.ReadDir(dir)
+	var out []os.DirEntry
+	for _, de := range all {
+		if strings.HasPrefix(de.Name(), ".") && strings.HasSuffix(de.Name(), ".lock") {
+			continue
+		}
+		out = append(out, de)
+	}
+	return out, err
+}
+
+// TestOpenRefusesSecondWriter: two writers on one audit log would interleave
+// independent seq/prev_hash values and break the chain, so a second Open is
+// refused while the first Log is open, and allowed once it is closed.
+func TestOpenRefusesSecondWriter(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "audit.log")
+	l, err := Open(path, testKey())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	if err := l.Append(Entry{Outcome: "first"}); err != nil {
+		t.Fatal(err)
+	}
+	_, err = Open(path, testKey())
+	if !errors.Is(err, instancelock.ErrHeld) {
+		t.Fatalf("a second writer on the same audit log must be refused, got %v", err)
+	}
+	if !strings.Contains(err.Error(), ".audit.log.lock") {
+		t.Errorf("the refusal must name the lock path: %v", err)
+	}
+
+	if err := l.Close(); err != nil {
+		t.Fatal(err)
+	}
+	l2, err := Open(path, testKey())
+	if err != nil {
+		t.Fatalf("Close must release the single-writer lock: %v", err)
+	}
+	defer l2.Close()
+	if err := l2.Append(Entry{Outcome: "second"}); err != nil {
+		t.Fatal(err)
+	}
+	if got := readEntries(t, path); len(got) != 2 {
+		t.Errorf("the chain must continue across the reopen: %d entries", len(got))
+	}
+}
+
+// TestLockSurvivesRotation: the lock lives on the sidecar, not the active file,
+// so rotating the log (a rename + reopen) must not drop it.
+func TestLockSurvivesRotation(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "audit.log")
+	l, err := Open(path, testKey())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	l.mu.Lock()
+	l.maxFileSize = 1 // every append rotates
+	l.mu.Unlock()
+	for i := 0; i < 3; i++ {
+		if err := l.Append(Entry{Outcome: "rotate"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := Open(path, testKey()); !errors.Is(err, instancelock.ErrHeld) {
+		t.Fatalf("the single-writer lock must survive rotation, got %v", err)
+	}
+}
+
+// TestFailedOpenReleasesLock: an audit log Open refuses (an unparseable last
+// record) must not leave the lock held behind it.
+func TestFailedOpenReleasesLock(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "audit.log")
+	if err := os.WriteFile(path, []byte("not a json record\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Open(path, testKey()); err == nil {
+		t.Fatal("Open must refuse an unparseable chain head")
+	}
+	lk, err := instancelock.Acquire(path)
+	if err != nil {
+		t.Fatalf("a failed Open must release the lock: %v", err)
+	}
+	lk.Release()
 }

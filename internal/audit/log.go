@@ -11,6 +11,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -21,6 +22,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/luisgf/infrabroker/internal/instancelock"
 	"github.com/luisgf/infrabroker/internal/monitor"
 )
 
@@ -206,6 +208,7 @@ type Log struct {
 	mu          sync.Mutex
 	f           logFile
 	path        string
+	lock        *instancelock.Lock // single-writer guard on the ".<name>.lock" sidecar; released by Close
 	signKey     ed25519.PrivateKey
 	redactor    Redactor // nil = no redaction
 	prevHash    string
@@ -234,19 +237,33 @@ type Log struct {
 // A4: restores seq and prevHash from the last existing entry to preserve the
 // integrity chain across process restarts.
 // L2: applies automatic rotation when the file exceeds AuditLogMaxSize.
+//
+// Single writer: before reading the chain, Open takes the exclusive instance
+// lock on the ".<name>.lock" sidecar (see package instancelock), so a second
+// writer — another process, or a second Open in this one while the first Log is
+// open — is refused instead of interleaving its own seq/prev_hash into the same
+// chain. The lock is on the sidecar, not on the active file, so it survives
+// rotation; Close (or process exit) releases it.
 func Open(path string, signKey ed25519.PrivateKey) (*Log, error) {
+	lock, err := instancelock.Acquire(path)
+	if err != nil {
+		return nil, fmt.Errorf("opening audit log: %w", err)
+	}
 	l := &Log{
 		path:        path,
+		lock:        lock,
 		signKey:     signKey,
 		maxFileSize: AuditLogMaxSize,
 	}
 	l.syncCond = sync.NewCond(&l.mu)
 	// A4: restore the chain from the existing log (if any).
 	if err := l.restoreChain(); err != nil {
+		lock.Release()
 		return nil, fmt.Errorf("restoring audit chain: %w", err)
 	}
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
 	if err != nil {
+		lock.Release()
 		return nil, fmt.Errorf("opening audit log: %w", err)
 	}
 	l.f = f
@@ -756,7 +773,7 @@ func (l *Log) syncTo(count uint64) error {
 	return nil
 }
 
-// Close closes the underlying file.
+// Close closes the underlying file and releases the single-writer lock.
 func (l *Log) Close() error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -765,8 +782,11 @@ func (l *Log) Close() error {
 	for l.syncing {
 		l.syncCond.Wait()
 	}
-	if l.f == nil { // a prior open failure left no handle to close
-		return nil
+	var ferr error
+	if l.f != nil { // nil: a prior open failure left no handle to close
+		ferr = l.f.Close()
 	}
-	return l.f.Close()
+	// After the file: the lock outlives every write. Release is idempotent and
+	// nil-safe (a Log built without Open has no lock).
+	return errors.Join(ferr, l.lock.Release())
 }

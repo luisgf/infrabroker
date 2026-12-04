@@ -106,7 +106,8 @@ func TestFreezeStoreSurvivesRestart(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "state.db")
 	now := time.Now()
 
-	s1, err := NewFreezeStoreDB(openStateDB(t, path))
+	db1 := openStateDB(t, path)
+	s1, err := NewFreezeStoreDB(db1)
 	if err != nil {
 		t.Fatalf("NewFreezeStoreDB: %v", err)
 	}
@@ -118,7 +119,9 @@ func TestFreezeStoreSurvivesRestart(t *testing.T) {
 	}
 
 	// "Restart": a new store over the same db.
-	s2, err := NewFreezeStoreDB(openStateDB(t, path))
+	db1.Close() // the old instance exits: its handle and instance lock go away
+	db2 := openStateDB(t, path)
+	s2, err := NewFreezeStoreDB(db2)
 	if err != nil {
 		t.Fatalf("NewFreezeStoreDB after restart: %v", err)
 	}
@@ -135,7 +138,8 @@ func TestFreezeStoreRemoveDurable(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "state.db")
 	now := time.Now()
 
-	s1, err := NewFreezeStoreDB(openStateDB(t, path))
+	db1 := openStateDB(t, path)
+	s1, err := NewFreezeStoreDB(db1)
 	if err != nil {
 		t.Fatalf("NewFreezeStoreDB: %v", err)
 	}
@@ -148,7 +152,9 @@ func TestFreezeStoreRemoveDurable(t *testing.T) {
 	}
 
 	// A removed freeze must NOT resurrect on restart (durable delete).
-	s2, err := NewFreezeStoreDB(openStateDB(t, path))
+	db1.Close() // the old instance exits: its handle and instance lock go away
+	db2 := openStateDB(t, path)
+	s2, err := NewFreezeStoreDB(db2)
 	if err != nil {
 		t.Fatalf("NewFreezeStoreDB after restart: %v", err)
 	}
@@ -218,7 +224,8 @@ func TestGrantStoreRevokeForSubject(t *testing.T) {
 func TestFreezeAddCheckpointFailureStillEnforces(t *testing.T) {
 	// Not parallel: swaps the package-level freezeCheckpoint hook.
 	path := filepath.Join(t.TempDir(), "state.db")
-	fs, err := NewFreezeStoreDB(openStateDB(t, path))
+	db1 := openStateDB(t, path)
+	fs, err := NewFreezeStoreDB(db1)
 	if err != nil {
 		t.Fatalf("NewFreezeStoreDB: %v", err)
 	}
