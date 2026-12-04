@@ -36,7 +36,8 @@ func TestRegistryPendingSurvivesRestartAndIsApprovable(t *testing.T) {
 	t.Parallel()
 	path := filepath.Join(t.TempDir(), "state.db")
 
-	r1, err := NewRegistryDB(time.Minute, openRegistryDB(t, path))
+	db1 := openRegistryDB(t, path)
+	r1, err := NewRegistryDB(time.Minute, db1)
 	if err != nil {
 		t.Fatalf("NewRegistryDB: %v", err)
 	}
@@ -46,7 +47,9 @@ func TestRegistryPendingSurvivesRestartAndIsApprovable(t *testing.T) {
 	}
 
 	// "Restart": a fresh registry over the same database.
-	r2, err := NewRegistryDB(time.Minute, openRegistryDB(t, path))
+	db1.Close() // the old instance exits: its handle and instance lock go away
+	db2 := openRegistryDB(t, path)
+	r2, err := NewRegistryDB(time.Minute, db2)
 	if err != nil {
 		t.Fatalf("NewRegistryDB after restart: %v", err)
 	}
@@ -83,7 +86,8 @@ func TestRegistryApprovedSurvivesRestartAndConsumesOnce(t *testing.T) {
 	t.Parallel()
 	path := filepath.Join(t.TempDir(), "state.db")
 
-	r1, err := NewRegistryDB(time.Minute, openRegistryDB(t, path))
+	db1 := openRegistryDB(t, path)
+	r1, err := NewRegistryDB(time.Minute, db1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -99,7 +103,9 @@ func TestRegistryApprovedSurvivesRestartAndConsumesOnce(t *testing.T) {
 		t.Fatal("BeginConsume should start")
 	}
 
-	r2, err := NewRegistryDB(time.Minute, openRegistryDB(t, path))
+	db1.Close() // the old instance exits: its handle and instance lock go away
+	db2 := openRegistryDB(t, path)
+	r2, err := NewRegistryDB(time.Minute, db2)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -117,7 +123,9 @@ func TestRegistryApprovedSurvivesRestartAndConsumesOnce(t *testing.T) {
 	r2.FinishConsume(a.ID, true)
 
 	// A third restart must see it consumed — it cannot come back to life.
-	r3, err := NewRegistryDB(time.Minute, openRegistryDB(t, path))
+	db2.Close() // the old instance exits: its handle and instance lock go away
+	db3 := openRegistryDB(t, path)
+	r3, err := NewRegistryDB(time.Minute, db3)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -181,7 +189,8 @@ func TestRegistryDeniedAndPurgeAcrossRestart(t *testing.T) {
 // let a stripped approval be approved-and-learned.
 func TestRegistryEndUserStrippedSurvivesRestart(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "state.db")
-	r1, err := NewRegistryDB(time.Minute, openRegistryDB(t, path))
+	db1 := openRegistryDB(t, path)
+	r1, err := NewRegistryDB(time.Minute, db1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -189,7 +198,9 @@ func TestRegistryEndUserStrippedSurvivesRestart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	r2, err := NewRegistryDB(time.Minute, openRegistryDB(t, path))
+	db1.Close() // the old instance exits: its handle and instance lock go away
+	db2 := openRegistryDB(t, path)
+	r2, err := NewRegistryDB(time.Minute, db2)
 	if err != nil {
 		t.Fatal(err)
 	}

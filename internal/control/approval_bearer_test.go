@@ -50,7 +50,9 @@ func TestRegistryStripsBearerTokenFromPersistedRequest(t *testing.T) {
 	// After a restart the token is gone (fail-closed): a gated caller's
 	// post-approval issuance is denied re-validation rather than trusting a
 	// tokenless re-forward.
-	r2, err := NewRegistryDB(time.Minute, openRegistryDB(t, path))
+	db.Close() // the old instance exits: its handle and instance lock go away
+	db1 := openRegistryDB(t, path)
+	r2, err := NewRegistryDB(time.Minute, db1)
 	if err != nil {
 		t.Fatalf("NewRegistryDB after restart: %v", err)
 	}

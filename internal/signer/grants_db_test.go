@@ -29,7 +29,8 @@ func TestGrantStoreSurvivesRestart(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "state.db")
 	now := time.Now()
 
-	s1, err := NewGrantStoreDB(openGrantDB(t, path))
+	db1 := openGrantDB(t, path)
+	s1, err := NewGrantStoreDB(db1)
 	if err != nil {
 		t.Fatalf("NewGrantStoreDB: %v", err)
 	}
@@ -53,7 +54,9 @@ func TestGrantStoreSurvivesRestart(t *testing.T) {
 	}
 
 	// "Restart": a brand-new store loads from the same database.
-	s2, err := NewGrantStoreDB(openGrantDB(t, path))
+	db1.Close() // the old instance exits: its handle and instance lock go away
+	db2 := openGrantDB(t, path)
+	s2, err := NewGrantStoreDB(db2)
 	if err != nil {
 		t.Fatalf("NewGrantStoreDB after restart: %v", err)
 	}
@@ -81,7 +84,9 @@ func TestGrantStoreSurvivesRestart(t *testing.T) {
 	if ok, err := s2.Revoke(allowID); err != nil || !ok {
 		t.Fatalf("revoke after restart: ok=%v err=%v", ok, err)
 	}
-	s3, err := NewGrantStoreDB(openGrantDB(t, path))
+	db2.Close() // the old instance exits: its handle and instance lock go away
+	db3 := openGrantDB(t, path)
+	s3, err := NewGrantStoreDB(db3)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -125,7 +130,8 @@ func TestGrantStoreSupersedeWaiverCleansDB(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "state.db")
 	now := time.Now()
 
-	s, err := NewGrantStoreDB(openGrantDB(t, path))
+	db1 := openGrantDB(t, path)
+	s, err := NewGrantStoreDB(db1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -143,7 +149,9 @@ func TestGrantStoreSupersedeWaiverCleansDB(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	s2, err := NewGrantStoreDB(openGrantDB(t, path))
+	db1.Close() // the old instance exits: its handle and instance lock go away
+	db2 := openGrantDB(t, path)
+	s2, err := NewGrantStoreDB(db2)
 	if err != nil {
 		t.Fatal(err)
 	}
