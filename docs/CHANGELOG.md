@@ -14,6 +14,15 @@
   and still accept classical third-party clients such as `curl` on
   OpenSSL < 3.5. Tests pin both halves.
 
+### Fixed
+- **The release job no longer runs a floating privileged binfmt image (#836)** —
+  `docker/setup-qemu-action` was pinned by commit, but its default input pulled
+  `tonistiigi/binfmt:latest` and ran it privileged inside the job that holds
+  `contents: write`, `packages: write` and the ghcr login, so every release
+  trusted whatever that tag pointed to at push time. The step is gone: the
+  image only copies the prebuilt per-arch binaries (no `RUN`), so the
+  multi-arch build executes nothing foreign and never needed emulation.
+
 ### Internal
 - **`gorilla/websocket` bumped for GO-2026-6278** — the WebSocket client used
   by the Slack approval bridge (indirectly, through `slack-go` socketmode)
