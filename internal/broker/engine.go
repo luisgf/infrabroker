@@ -213,6 +213,13 @@ type HostConfig struct {
 	Principal string `json:"principal"`
 	HostKey   string `json:"host_key"`
 	Jump      string `json:"jump,omitempty"`
+	// RequirePQKex accepts only the post-quantum hybrid key exchange
+	// (mlkem768x25519-sha256) when connecting to this host, failing the
+	// connection instead of falling back to a classical one. Needs OpenSSH
+	// >= 9.9 on the host. Per hop: set it on a bastion to cover the bastion
+	// hop too. Off by default. LOCAL mode only; in remote mode it is set in
+	// signer.json (#864).
+	RequirePQKex bool `json:"require_pq_kex,omitempty"`
 	// SourceAddress: per-host override of the global value for THIS host's cert.
 	// LOCAL mode only.
 	SourceAddress string `json:"source_address,omitempty"`
@@ -920,6 +927,7 @@ func policyFromHosts(cfg *Config) signer.PolicyTable {
 			User:              hc.User,
 			HostKey:           hc.HostKey,
 			Jump:              hc.Jump,
+			RequirePQKex:      hc.RequirePQKex,
 			Principal:         hc.Principal,
 			SourceAddress:     src,
 			AllowAsBastion:    hc.AllowAsBastion || jumpTargets[name],
@@ -950,7 +958,8 @@ func (e *Engine) hostInfo(name string) (signer.HostInfo, bool) {
 		return signer.HostInfo{}, false
 	}
 	return signer.HostInfo{Addr: hc.Addr, User: hc.User, HostKey: hc.HostKey, Jump: hc.Jump,
-		AllowSudo: hc.AllowSudo, AllowPTY: hc.AllowPTY, AllowFileTransfer: hc.AllowFileTransfer, Groups: hc.Groups}, true
+		AllowSudo: hc.AllowSudo, AllowPTY: hc.AllowPTY, AllowFileTransfer: hc.AllowFileTransfer, Groups: hc.Groups,
+		RequirePQKex: hc.RequirePQKex}, true
 }
 
 // refreshHostsNow reloads the remote signer host view immediately. It is used
@@ -1015,9 +1024,12 @@ func (e *Engine) refreshHostsForNewConnection(ctx context.Context) error {
 }
 
 // connectivitySignature captures the physical route for a logical host:
-// chain order plus addr/user/host_key/jump for every hop. It intentionally does
-// not include policy-only fields such as sudo/PTY/groups; those are revalidated
-// by the signer preflight itself.
+// chain order plus addr/user/host_key/jump/require_pq_kex for every hop. It
+// intentionally does not include policy-only fields such as sudo/PTY/groups;
+// those are revalidated by the signer preflight itself. require_pq_kex is part
+// of the route because it decides how the hop's transport was negotiated: a
+// session opened before it was turned on may be running over a classical key
+// exchange, so the change must invalidate it like a route change (#864).
 func (e *Engine) connectivitySignature(host string) (string, error) {
 	chain, err := e.resolveChain(host)
 	if err != nil {
@@ -1029,14 +1041,22 @@ func (e *Engine) connectivitySignature(host string) (string, error) {
 		if !ok {
 			return "", fmt.Errorf("unknown host in chain: %q", name)
 		}
-		writeSignaturePart(&b, name)
-		writeSignaturePart(&b, hi.Addr)
-		writeSignaturePart(&b, hi.User)
-		writeSignaturePart(&b, hi.HostKey)
-		writeSignaturePart(&b, hi.Jump)
-		b.WriteByte('|')
+		writeHopSignature(&b, name, hi)
 	}
 	return b.String(), nil
+}
+
+// writeHopSignature appends one hop's part of a connectivity signature. Both
+// the session-open path (buildHopsWithPrefix) and the revalidation path
+// (connectivitySignature) use it, so the two cannot drift.
+func writeHopSignature(b *strings.Builder, name string, hi signer.HostInfo) {
+	writeSignaturePart(b, name)
+	writeSignaturePart(b, hi.Addr)
+	writeSignaturePart(b, hi.User)
+	writeSignaturePart(b, hi.HostKey)
+	writeSignaturePart(b, hi.Jump)
+	writeSignaturePart(b, strconv.FormatBool(hi.RequirePQKex))
+	b.WriteByte('|')
 }
 
 func writeSignaturePart(b *strings.Builder, s string) {
@@ -1140,7 +1160,7 @@ func (e *Engine) Execute(ctx context.Context, c Caller, host, command string, tt
 	execOpts := sshrun.ExecOptions{PTY: opts.PTY, Stdin: opts.Stdin}
 	res, err := sshrun.ExecOnce(ctx, conn.Client, command, execOpts)
 	if err != nil {
-		e.auditE(audit.Entry{Caller: c.ID, EndUserContext: c.Context, Host: host, Command: command, Serial: serial, Outcome: "error", Err: err.Error()})
+		e.auditE(audit.Entry{Caller: c.ID, EndUserContext: c.Context, Host: host, Command: command, Serial: serial, Outcome: "error", Err: err.Error(), SSHKex: conn.KeyExchangeSummary()})
 		return nil, fmt.Errorf("%w: execution: %v", ErrUpstream, err)
 	}
 	// Fail-closed gate: the command already ran, but withhold its output if the
@@ -1164,6 +1184,7 @@ func (e *Engine) Execute(ctx context.Context, c Caller, host, command string, tt
 		PolicyRule:     decisionRule(dec),
 		Warning:        strings.Join(warnings, "; "),
 		ApprovedVia:    approvedVia,
+		SSHKex:         conn.KeyExchangeSummary(),
 	}); err != nil {
 		return nil, err
 	}
@@ -1341,6 +1362,7 @@ func (e *Engine) buildHops(ctx context.Context, c Caller, host string, ttl time.
 		hops = append(hops, sshrun.Hop{
 			Addr: hi.Addr, User: hi.User, HostKey: hostKey,
 			PrivateKey: priv, Certificate: issued.Certificate,
+			RequirePQKex: hi.RequirePQKex,
 		})
 		if isTarget {
 			finalSerial = issued.Serial
@@ -1376,12 +1398,7 @@ func (e *Engine) buildHopsWithPrefix(ctx context.Context, c Caller, host string,
 			return nil, 0, "", "", nil, time.Time{}, fmt.Errorf("unknown host in chain: %q", name)
 		}
 		isTarget := i == len(chain)-1
-		writeSignaturePart(&connectivitySig, name)
-		writeSignaturePart(&connectivitySig, hi.Addr)
-		writeSignaturePart(&connectivitySig, hi.User)
-		writeSignaturePart(&connectivitySig, hi.HostKey)
-		writeSignaturePart(&connectivitySig, hi.Jump)
-		connectivitySig.WriteByte('|')
+		writeHopSignature(&connectivitySig, name, hi)
 
 		priv, pub, err := ca.GenerateEphemeralKey()
 		if err != nil {
@@ -1423,6 +1440,7 @@ func (e *Engine) buildHopsWithPrefix(ctx context.Context, c Caller, host string,
 		hops = append(hops, sshrun.Hop{
 			Addr: hi.Addr, User: hi.User, HostKey: hostKey,
 			PrivateKey: priv, Certificate: issued.Certificate,
+			RequirePQKex: hi.RequirePQKex,
 		})
 		// ValidBefore is the authoritative expiry the signer clamped to
 		// (<= that host's max_ttl), not the broker's requested TTL. The signer

@@ -461,6 +461,7 @@ func (e *Engine) OpenSession(ctx context.Context, c Caller, host, mode string, t
 		Command:        "mode=" + mode,
 		Elevation:      opts.elevationLabel(),
 		PTY:            opts.PTY,
+		SSHKex:         conn.KeyExchangeSummary(),
 	}); err != nil {
 		e.sessions.remove(s.id)
 		s.close()

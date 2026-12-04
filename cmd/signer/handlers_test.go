@@ -115,6 +115,42 @@ func TestHandleHostsAppliesAllowedCallers(t *testing.T) {
 	}
 }
 
+// TestHandleHostsExposesRequirePQKex pins that a host's require_pq_kex in
+// signer.json reaches the broker through /v1/hosts: the broker enforces it at
+// the SSH handshake, so a field dropped here would silently let it downgrade to
+// a classical key exchange (#864). It is a connectivity field, exposed like
+// addr/host_key, unlike the issuance-policy fields that never leave the signer.
+func TestHandleHostsExposesRequirePQKex(t *testing.T) {
+	t.Parallel()
+	srv := &server{hosts: signer.PolicyTable{
+		"pq":      {Addr: "10.0.0.1:22", User: "deploy", Principal: "host:pq", RequirePQKex: true},
+		"classic": {Addr: "10.0.0.2:22", User: "deploy", Principal: "host:classic"},
+	}}
+	rec := httptest.NewRecorder()
+	srv.handleHosts(rec, hostsRequestAs("broker-1"))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", rec.Code)
+	}
+	var got map[string]signer.WireHostInfo
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if !got["pq"].RequirePQKex {
+		t.Errorf("require_pq_kex dropped from /v1/hosts: %s", rec.Body.String())
+	}
+	if got["classic"].RequirePQKex {
+		t.Error("require_pq_kex must default to false")
+	}
+	// omitempty: a host without the requirement keeps the pre-#864 wire shape.
+	var raw map[string]map[string]json.RawMessage
+	if err := json.Unmarshal(rec.Body.Bytes(), &raw); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := raw["classic"]["require_pq_kex"]; ok {
+		t.Error("require_pq_kex must be omitted when false")
+	}
+}
+
 // TestHandleSignRejectsTokenInjectionInAuditFields is the regression test for
 // the audit-record token-forgery gap: auditEmission concatenates role / purpose
 // / session_mode / end_user / sudo_user into a space-separated key=value token

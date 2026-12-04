@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"strings"
 	"time"
 
 	"golang.org/x/crypto/ssh"
@@ -88,13 +89,53 @@ type Hop struct {
 	// PrivateKey + Certificate form the signer for this hop's ephemeral cert.
 	PrivateKey  ed25519.PrivateKey
 	Certificate *ssh.Certificate
+	// RequirePQKex restricts this hop's key exchange to the post-quantum
+	// hybrid (PQKeyExchange), so the handshake fails instead of falling back
+	// to a classical one (#864).
+	RequirePQKex bool
 }
+
+// PQKeyExchange is the post-quantum hybrid key exchange (ML-KEM-768 +
+// X25519) that x/crypto/ssh implements and offers first by default. sshd
+// supports it from OpenSSH 9.9 (default since 10.0). x/crypto does not
+// implement sntrup761x25519-sha512, so against an older sshd the default
+// negotiation falls back to a classical key exchange (#864).
+const PQKeyExchange = ssh.KeyExchangeMLKEM768X25519
 
 // Conn wraps the SSH client to the final target and keeps intermediate clients
 // so they can be closed in reverse order.
 type Conn struct {
 	Client  *ssh.Client
 	closers []io.Closer
+	// KeyExchanges holds the key exchange negotiated with each hop, in chain
+	// order (bastions first, the target last), for the audit record (#864).
+	KeyExchanges []string
+}
+
+// KeyExchangeSummary renders KeyExchanges for an audit record: one
+// comma-separated entry per hop in chain order, empty when unknown.
+func (c *Conn) KeyExchangeSummary() string {
+	return strings.Join(c.KeyExchanges, ",")
+}
+
+// negotiatedKex returns the key exchange negotiated on c, or "" if the
+// connection does not expose its negotiated algorithms.
+func negotiatedKex(c ssh.Conn) string {
+	if m, ok := c.(ssh.AlgorithmsConnMetadata); ok {
+		return m.Algorithms().KeyExchange
+	}
+	return ""
+}
+
+// explainKexError rewords a key-exchange negotiation failure on a hop that
+// requires the post-quantum hybrid, so the operator sees why the host was
+// refused instead of a bare algorithm list. Other errors pass through.
+func explainKexError(h Hop, err error) error {
+	var neg *ssh.AlgorithmNegotiationError
+	if h.RequirePQKex && errors.As(err, &neg) && neg.What == "key exchange" {
+		return fmt.Errorf("host requires post-quantum key exchange (require_pq_kex) but its sshd does not offer %s (OpenSSH >= 9.9 needed): %w", PQKeyExchange, err)
+	}
+	return err
 }
 
 // Close closes the final client and the chain of intermediaries.
@@ -138,7 +179,7 @@ func hopClientConfig(h Hop, timeout time.Duration) (*ssh.ClientConfig, error) {
 	if err != nil {
 		return nil, fmt.Errorf("certificate signer (%s): %w", h.Addr, err)
 	}
-	return &ssh.ClientConfig{
+	cfg := &ssh.ClientConfig{
 		User:              h.User,
 		Auth:              []ssh.AuthMethod{ssh.PublicKeys(certSigner)},
 		HostKeyCallback:   ssh.FixedHostKey(h.HostKey),
@@ -147,7 +188,14 @@ func hopClientConfig(h Hop, timeout time.Duration) (*ssh.ClientConfig, error) {
 		// which Dial below uses, ignores it. The handshake is bounded by
 		// handshake() instead (#810).
 		Timeout: timeout,
-	}, nil
+	}
+	// Left nil, KeyExchanges keeps x/crypto's default list, which already
+	// offers PQKeyExchange first; a host that requires it offers nothing else,
+	// so an sshd without it fails the handshake instead of downgrading (#864).
+	if h.RequirePQKex {
+		cfg.KeyExchanges = []string{PQKeyExchange}
+	}
+	return cfg, nil
 }
 
 // hostKeyAlgorithmsFor returns the server_host_key_algorithms the client offers
@@ -198,11 +246,11 @@ func Dial(ctx context.Context, hops []Hop, timeout time.Duration) (*Conn, error)
 	c0, chans, reqs, err := handshake(ctx, tcp, hops[0].Addr, cfg0, timeout, func() { _ = tcp.Close() })
 	if err != nil {
 		tcp.Close()
-		return nil, fmt.Errorf("handshake %s: %w", hops[0].Addr, err)
+		return nil, fmt.Errorf("handshake %s: %w", hops[0].Addr, explainKexError(hops[0], err))
 	}
 	current := ssh.NewClient(c0, chans, reqs)
 
-	conn := &Conn{Client: current}
+	conn := &Conn{Client: current, KeyExchanges: []string{negotiatedKex(c0)}}
 	for i := 1; i < len(hops); i++ {
 		cfg, err := hopClientConfig(hops[i], timeout)
 		if err != nil {
@@ -229,12 +277,13 @@ func Dial(ctx context.Context, hops []Hop, timeout time.Duration) (*Conn, error)
 		if err != nil {
 			nc.Close()
 			conn.closeAll()
-			return nil, fmt.Errorf("handshake %s (via bastion): %w", hops[i].Addr, err)
+			return nil, fmt.Errorf("handshake %s (via bastion): %w", hops[i].Addr, explainKexError(hops[i], err))
 		}
 		// The previous client becomes an intermediate (to be closed at the end).
 		conn.closers = append(conn.closers, current)
 		current = ssh.NewClient(cc, chans, reqs)
 		conn.Client = current
+		conn.KeyExchanges = append(conn.KeyExchanges, negotiatedKex(cc))
 	}
 	return conn, nil
 }

@@ -144,6 +144,46 @@ Create `/etc/ssh/auth_principals/<user>` with the host's `principal` (e.g.
 [ARCHITECTURE.md § Privilege elevation](ARCHITECTURE.md#privilege-elevation-sudo-nopasswd).
 See also `deploy/sshd_config.snippet`.
 
+### Post-quantum key exchange (`require_pq_kex`)
+
+The broker → host SSH link carries command output and file contents, so it is
+the link most exposed to traffic recorded today and decrypted later by a
+quantum adversary. The broker offers the post-quantum hybrid key exchange
+`mlkem768x25519-sha256` first. An sshd that supports it (OpenSSH ≥ 9.9, the
+default from 10.0) negotiates it with no configuration. An older sshd falls
+back to a classical key exchange (`curve25519-sha256`): the broker does not
+implement `sntrup761x25519-sha512`, the PQ default of OpenSSH 9.0–9.8.
+
+Every `executed` and `session_open` record in the broker audit log carries the
+negotiated key exchange per hop in `ssh_kex`. To find the hosts still on a
+classical one:
+
+```bash
+broker-ctl audit show --log audit.log --outcome executed --json \
+  | jq -r 'select(.ssh_kex != null and (.ssh_kex | split(",") | any(. != "mlkem768x25519-sha256"))) | .host' \
+  | sort -u
+```
+
+To refuse the downgrade, set `"require_pq_kex": true` on the host: in
+`signer.json` in remote mode, in the broker's `config.json` in local mode.
+The broker then offers only the hybrid, and a connection to an sshd without it
+fails with an error naming `require_pq_kex` instead of running over a
+classical key exchange. The setting is per hop: behind a bastion, the target's
+setting protects the target hop (the traffic past the bastion), and the
+bastion needs its own setting to cover the bastion hop. Turning it on or off
+for a host invalidates that host's open sessions at their next command, like
+any route change.
+
+> **Version skew:** the control plane and the broker must be at least as new
+> as the signer. An older control plane drops `require_pq_kex` from
+> `/v1/hosts`, and an older broker ignores it, so the requirement is silently
+> not enforced. Check `ssh_kex` in the audit log after enabling it.
+
+> **Host key pinning:** keep pinning the host's **Ed25519** key in `host_key`,
+> even after enabling the post-quantum host key
+> (`ssh-mldsa44-ed25519@openssh.com`) in sshd. The broker cannot parse that
+> key type, so pinning it breaks every connection to the host.
+
 ### 2.1 Adding a Kubernetes cluster (optional)
 
 The signer can also broker Kubernetes access (credential-broker; see
