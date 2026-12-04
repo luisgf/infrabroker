@@ -19,6 +19,15 @@
   covers enabling it and warns against pinning an
   `ssh-mldsa44-ed25519@openssh.com` host key, which the broker cannot parse.
 
+### Internal
+- **`gorilla/websocket` bumped for GO-2026-6278** — the WebSocket client used
+  by the Slack approval bridge (indirectly, through `slack-go` socketmode)
+  generated frame mask keys with a weak PRNG. It is now pinned to upstream
+  commit `d67f41855da4`, which uses `crypto/rand` (there is no tagged release
+  with the fix; `slack-go` still requires v1.5.3). The bridge talks to Slack
+  over TLS, so the practical exposure was low, but the finding failed the
+  required `govulncheck` check on every pull request.
+
 ## [v3.2.0] - 2026-11-18
 
 Fifth security audit pass, shipped together with the four passes merged since
