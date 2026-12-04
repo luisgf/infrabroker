@@ -19,6 +19,18 @@
   covers enabling it and warns against pinning an
   `ssh-mldsa44-ed25519@openssh.com` host key, which the broker cannot parse.
 
+### Changed
+- **Internal TLS links require a post-quantum key exchange (#865)** — the
+  TLS clients (broker, control plane → signer, `broker-ctl`,
+  `approval-bridge`) now offer only the ML-KEM hybrids (`X25519MLKEM768`,
+  `SecP256r1MLKEM768`, `SecP384r1MLKEM1024`). Until now every internal link
+  negotiated one only because Go does so by default, and a server-side
+  `CurvePreferences` change, `GODEBUG=tlsmlkem=0` or a proxy with an older TLS
+  stack would have silently downgraded it. Such a link now fails the
+  handshake instead. The servers are unchanged: they still prefer the hybrid
+  and still accept classical third-party clients such as `curl` on
+  OpenSSL < 3.5. Tests pin both halves.
+
 ### Internal
 - **`gorilla/websocket` bumped for GO-2026-6278** — the WebSocket client used
   by the Slack approval bridge (indirectly, through `slack-go` socketmode)
