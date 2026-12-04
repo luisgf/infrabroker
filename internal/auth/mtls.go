@@ -10,8 +10,24 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"slices"
 	"unicode"
 )
+
+// pqKeyExchanges are the post-quantum hybrid key exchanges (ML-KEM plus a
+// classical ECDH) that crypto/tls implements. Recorded TLS traffic protected
+// by one of them cannot be decrypted later by a quantum adversary. All three
+// are listed so a FIPS-mode build, which excludes X25519, still has one
+// (#865).
+var pqKeyExchanges = []tls.CurveID{tls.X25519MLKEM768, tls.SecP256r1MLKEM768, tls.SecP384r1MLKEM1024}
+
+// The server configs below deliberately leave CurvePreferences unset. Go's
+// default list prefers X25519MLKEM768, so every client that supports a hybrid
+// (all of ours, through ClientTLSConfig) negotiates one, while third-party
+// clients with an older TLS stack (curl on OpenSSL < 3.5, agents calling the
+// broker's mTLS frontend) can still connect classically. Setting
+// CurvePreferences on a server, or GODEBUG=tlsmlkem=0, would silently drop the
+// hybrid for every client that is not ours; tests pin the default (#865).
 
 // ServerTLSConfig returns a *tls.Config that requires mTLS with clients signed
 // by clientCAFile, presenting the (serverCertFile, serverKeyFile) pair.
@@ -54,6 +70,15 @@ func ServerTLSConfigNoClientAuth(serverCertFile, serverKeyFile string) (*tls.Con
 // ClientTLSConfig builds the TLS config for an mTLS client: presents
 // (certFile, keyFile) and verifies the server against serverCAFile. Used by
 // the broker to talk to the signing service.
+//
+// Every user of it talks to one of our own servers (broker → signer or control
+// plane, control plane → signer, broker-ctl, approval-bridge), which always
+// support the post-quantum hybrids. So it offers only pqKeyExchanges: an
+// internal link is post-quantum or the handshake fails, instead of silently
+// downgrading (a server built or run with GODEBUG=tlsmlkem=0, or a proxy in
+// between with an older TLS stack). GODEBUG=tlsmlkem=0 on the client side
+// removes the hybrids from Go's defaults, which leaves nothing to offer, so it
+// fails closed too (#865).
 func ClientTLSConfig(certFile, keyFile, serverCAFile string) (*tls.Config, error) {
 	cert, err := tls.LoadX509KeyPair(certFile, keyFile)
 	if err != nil {
@@ -68,9 +93,10 @@ func ClientTLSConfig(certFile, keyFile, serverCAFile string) (*tls.Config, error
 		return nil, fmt.Errorf("invalid server CA: %s", serverCAFile)
 	}
 	return &tls.Config{
-		Certificates: []tls.Certificate{cert},
-		RootCAs:      pool,
-		MinVersion:   tls.VersionTLS13,
+		Certificates:     []tls.Certificate{cert},
+		RootCAs:          pool,
+		MinVersion:       tls.VersionTLS13,
+		CurvePreferences: slices.Clone(pqKeyExchanges),
 	}, nil
 }
 
