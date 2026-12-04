@@ -79,6 +79,17 @@ without it. A compromised broker or control plane cannot forge certificates.
 ### Broker → signer (and via control plane)
 - **mTLS with TLS 1.3 minimum.** The caller identity is the client-cert CN — not
   assertable by the broker in the request body.
+- **Post-quantum key exchange on internal links (#865).** Our TLS clients
+  (broker, control plane → signer, `broker-ctl`, `approval-bridge`) offer only
+  the ML-KEM hybrids (`X25519MLKEM768`, `SecP256r1MLKEM768`,
+  `SecP384r1MLKEM1024`). So a recorded internal session cannot be decrypted
+  later by a quantum adversary, and a server or proxy without them fails the
+  handshake instead of downgrading. The servers keep Go's defaults, which
+  prefer the hybrid but still accept classical clients (`curl` on OpenSSL
+  < 3.5, agents on older runtimes). Those clients' own traffic is therefore
+  only as protected as their TLS stack allows. Do not set
+  `GODEBUG=tlsmlkem=0`: on a server it drops the hybrid for every client, and
+  on our clients it makes every connection fail.
 - **The broker sends an intent, not constraints.** The signer derives every
   certificate constraint from policy; the broker cannot widen its own grant.
 - **Per-group RBAC** (broker CN → `allowed_groups`) and optional per-host
