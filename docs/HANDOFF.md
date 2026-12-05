@@ -16,9 +16,10 @@
 >   verificable (#866, #884). Además: flock de instancia única (#859, #860 —
 >   dos sesiones MCP stdio sobre el mismo `audit_log` dejan a la segunda sin
 >   herramientas), límite de `/v1/sign` a 448 KiB (#885), Go 1.27.4 (#863).
->   Probado en laboratorio con OpenSSH 10.0/9.2 y k3s 1.35/1.30. **Pendiente:**
->   PQ SSH CA (#868, bloqueado upstream), ML-DSA en la PKI interna, relay del
->   control plane / OIDC / bastión sin probar extremo a extremo, y
+>   Probado en laboratorio con OpenSSH 10.0/9.2 y k3s 1.35/1.30, directo y a
+>   través del control plane. **Pendiente:** PQ SSH CA (#868, bloqueado
+>   upstream), ML-DSA en la PKI interna, `serve-mcp-http` con OIDC y saltos
+>   por bastión sin probar extremo a extremo, y
 >   `POST /v1/ssh_run` conserva su límite de 64 KiB de cuerpo.
 > - **v3.2.0** (minor): **audit #800–#843** (quinta pasada, más las cuatro
 >   fusionadas desde v3.1.3). Lo crítico: **`shell_parse` pasa a ser una

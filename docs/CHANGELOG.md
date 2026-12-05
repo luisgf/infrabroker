@@ -30,8 +30,9 @@ minutes and run `install-shim.sh --require-v2`. Ship and retain the new
 `*.checkpoints` sidecars with the audit log segments.
 
 Exercised against real OpenSSH 10.0 / 9.2 servers and Kubernetes 1.35 / 1.30
-API servers. Not exercised end to end: the control plane relay,
-`serve-mcp-http` with OIDC, and bastion hops.
+API servers, directly and through the control plane (relayed `require_pq_kex`
+for hosts and clusters, sealed-exec v2, human approval, `require_pq_tls`). Not
+exercised end to end: `serve-mcp-http` with OIDC, and bastion hops.
 
 ### Added
 - **Sealed-exec envelope v2 with a hybrid Ed25519 + ML-DSA-44 signature
