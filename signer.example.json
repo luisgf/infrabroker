@@ -6,6 +6,9 @@
   "server_cert": "pki/signer.crt",
   "server_key": "pki/signer.key",
   "client_ca": "pki/brokers_ca.crt",
+  // Accept only the post-quantum hybrid TLS key exchange (off by default; see
+  // docs/OPERATIONS.md). Uncomment once the log shows no classical callers.
+  // "require_pq_tls": true,
 
   // Custody: PEM for now; replaceable with a crypto.Signer from KMS/Secure
   // Enclave/HSM without touching the rest (ca.LoadCAFromPEM → ssh.Signer).

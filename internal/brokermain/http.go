@@ -42,7 +42,7 @@ func RunHTTP(args []string) {
 	eng, cfg := Boot("broker", cfgPath)
 	defer eng.Close()
 
-	tlsCfg, err := auth.ServerTLSConfig(cfg.ServerCert, cfg.ServerKey, cfg.ClientCA)
+	tlsCfg, err := auth.ServerTLSConfig(cfg.ServerCert, cfg.ServerKey, cfg.ClientCA, auth.RequirePQKex(cfg.RequirePQTLS))
 	if err != nil {
 		log.Fatalf("tls: %v", err)
 	}
@@ -51,7 +51,7 @@ func RunHTTP(args []string) {
 	mux.HandleFunc("/v1/ssh_run", sshRunHandler(eng))
 
 	log.Printf("broker HTTP (mTLS) on %s", cfg.Listen)
-	serveHTTP(cfg, tlsCfg, mux, "broker")
+	serveHTTP(cfg, tlsCfg, auth.NewKexReporter("broker").Middleware(auth.CallerCNIdentity, mux), "broker")
 }
 
 // sshRunHandler serves POST /v1/ssh_run: run one command for the mTLS caller

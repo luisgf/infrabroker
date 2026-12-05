@@ -86,8 +86,9 @@ without it. A compromised broker or control plane cannot forge certificates.
   later by a quantum adversary, and a server or proxy without them fails the
   handshake instead of downgrading. The servers keep Go's defaults, which
   prefer the hybrid but still accept classical clients (`curl` on OpenSSL
-  < 3.5, agents on older runtimes). Those clients' own traffic is therefore
-  only as protected as their TLS stack allows. Do not set
+  < 3.5, agents on older runtimes); they are logged once per caller and
+  `require_pq_tls` refuses them (#878). Those clients' own traffic is
+  therefore only as protected as their TLS stack allows. Do not set
   `GODEBUG=tlsmlkem=0`: on a server it drops the hybrid for every client (the
   server logs a warning), and our clients refuse to start under it.
 - **The broker sends an intent, not constraints.** The signer derives every
@@ -714,7 +715,13 @@ exchange:
   exchange otherwise. Our own clients always get the hybrid; a third-party
   client (`curl`, an agent on the `mcp-broker-http` frontend) gets it only if
   its TLS stack supports it, and the Kubernetes API server decides for the
-  Kubernetes client.
+  Kubernetes client. Each server logs the first classical key exchange per
+  caller identity (certificate CN or OIDC subject, once per process, at most
+  1024 identities), so the exposed callers are visible, and an opt-in
+  `require_pq_tls` per server refuses classical clients once none is left (#878,
+  [OPERATIONS.md](OPERATIONS.md#tls-servers-who-still-connects-classically-require_pq_tls)).
+  The signal is a log line, not a hash-chained audit record; a caller that is
+  never seen again after a restart is reported again.
 - **Broker → host SSH:** `mlkem768x25519-sha256` is offered first and is
   negotiated by OpenSSH ≥ 9.9. An older sshd falls back to
   `curve25519-sha256`: the broker does not implement `sntrup761x25519-sha512`,
@@ -776,7 +783,7 @@ signature in the system is classical today:
 | Stolen cert reuse within TTL | **Accepted risk** — no revocation; bounded by minutes-long TTL |
 | Compromised agent, Kubernetes actions | **Partial** — layer-A default-deny action policy + approval; layer-B is the SA's RBAC (a bound token grants the SA's whole RBAC for its TTL, not one call — gap #10) |
 | Audit-log tail truncation by a writer of the log directory | **Accepted residual** — interior tampering is detected, newest-record loss is not; ship off-host and compare (gap #14) |
-| Recorded traffic decrypted later by a quantum adversary | **Mitigated** on internal TLS; **partial** on SSH (needs OpenSSH ≥ 9.9 on the host, enforceable with `require_pq_kex`) and on TLS with third-party clients (gap #15) |
+| Recorded traffic decrypted later by a quantum adversary | **Mitigated** on internal TLS; **partial** on SSH (needs OpenSSH ≥ 9.9 on the host, enforceable with `require_pq_kex`) and on TLS with third-party clients (gap #15; observable per caller, enforceable with `require_pq_tls`) |
 | Signatures forged by a quantum adversary | **Open** — all signatures are classical; the audit log is the long-lived one, the SSH CA is blocked upstream (gap #15) |
 | Signer/operator compromise | **Out of scope** — trusted root |
 
