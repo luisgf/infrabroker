@@ -158,6 +158,21 @@
   request. `docs/OPERATIONS.md` § 2.2 "Command length" now gives, for v1 and v2
   separately, what works end to end. The most one of these two mTLS endpoints
   now buffers per request is 448 KiB, up from 64 KiB.
+- **`require_pq_tls` is no longer a silent no-op on a signer reload (#886)** —
+  setting it in `signer.json` and sending `SIGHUP` logged a normal reload while
+  the signer kept accepting classical TLS key exchanges. The signer now reads
+  the requirement on every handshake: a reload (`SIGHUP`, `POST /v1/reload`,
+  `auto_reload_seconds`, a policy mutation) turns it on or off for new
+  connections, and a reload that turns it on under `GODEBUG=tlsmlkem=0` is
+  refused with the previous config kept. Settings that are still read only at
+  startup (`listen`, TLS material, `audit_log`, `audit_key`, `audit_pq_key`,
+  `audit_checkpoint_*`, `audit_fail_mode`, `redact`, `state_db`,
+  `monitor_listen`, `max_grant_ttl_seconds`, `auto_reload_seconds`) now produce
+  a `reload: warning:` log line when the file differs from the running value,
+  and `POST /v1/reload` returns them in a new `warnings` array, which
+  `broker-ctl reload` prints. The control plane, `serve-http` and
+  `serve-mcp-http` have no reload; their `require_pq_tls` is read at startup
+  (docs/OPERATIONS.md § 3).
 - **The release job no longer runs a floating privileged binfmt image (#836)** —
   `docker/setup-qemu-action` was pinned by commit, but its default input pulled
   `tonistiigi/binfmt:latest` and ran it privileged inside the job that holds
