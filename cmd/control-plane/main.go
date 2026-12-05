@@ -359,10 +359,8 @@ func (s *server) handleSign(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	r.Body = http.MaxBytesReader(w, r.Body, 64*1024)
-	var req signer.WireRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, "invalid request", http.StatusBadRequest)
+	req, ok := signer.ReadSignRequest(w, r)
+	if !ok {
 		return
 	}
 

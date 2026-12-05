@@ -146,6 +146,18 @@
   environment and any default compiled into the binary.
 
 ### Fixed
+- **A command the broker accepts is no longer refused by the signer with an
+  opaque `invalid request` (#885)** — the signer and the control plane capped the
+  whole `/v1/sign` body at 64 KiB while the broker accepts a 64 KiB command, and
+  the JSON encoder writes `<`, `>` and `&` as six bytes, so a command of 40,017
+  bytes dense in `>/dev/null 2>&1 &&` was refused at the signer. Both now share
+  one limit derived from the broker's input limit under worst-case escaping
+  (448 KiB: 6 x 64 KiB of command plus 64 KiB for the other fields; a test ties
+  it to `MaxInputLen`), and a larger body is answered `413` with a message that
+  names the limit. The broker's signing client also stops HTML-escaping the
+  request. `docs/OPERATIONS.md` § 2.2 "Command length" now gives, for v1 and v2
+  separately, what works end to end. The most one of these two mTLS endpoints
+  now buffers per request is 448 KiB, up from 64 KiB.
 - **The release job no longer runs a floating privileged binfmt image (#836)** —
   `docker/setup-qemu-action` was pinned by commit, but its default input pulled
   `tonistiigi/binfmt:latest` and ran it privileged inside the job that holds

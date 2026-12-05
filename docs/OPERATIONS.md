@@ -736,8 +736,27 @@ rather than letting it fail at the host. Neither the SSH packet limit
 (256 KiB) nor the shim's own `/bin/sh -c` exec of the inner command is
 reached first.
 
-The longest command an envelope can carry (64-character host name, measured by
-`TestEnvelopeSizeLimit`):
+Three limits apply to a command, in the order it meets them:
+
+1. The broker accepts at most **65,536 bytes** (64 KiB, `MaxInputLen`) per
+   command, whatever it is made of.
+2. The request that carries it to the signer (`POST /v1/sign`, direct or through
+   the control plane) is capped at **458,752 bytes** (448 KiB), derived from
+   the first limit: Go's JSON encoder writes `<`, `>`, `&`, control characters
+   and invalid UTF-8 as six bytes each, so 65,536 bytes of command can take
+   393,216 bytes of body, and 64 KiB more is kept for the other fields. A
+   command within limit 1 never meets limit 2. A request over it is answered
+   `413` with `request body too large: the limit is 458752 bytes`. Brokers of
+   this version send the command unescaped; the larger limit also covers an
+   older broker that escapes. (Before this limit existed the cap was 64 KiB for
+   the whole body, so a command made of `<`, `>` or `&` was refused above
+   about 10,900 bytes, with an opaque `invalid request`.)
+3. The envelope the signer issues is capped at **131,050 bytes** (see above)
+   and a longer one is refused at the preflight with `command too long for a
+   sealed-exec envelope`.
+
+Only limit 3 depends on the envelope version. The longest command an envelope
+can carry (64-character host name, measured by `TestEnvelopeSizeLimit`):
 
 | Command made of | v1 | v2 |
 |---|---|---|
@@ -745,13 +764,17 @@ The longest command an envelope can carry (64-character host name, measured by
 | `<`, `>` or `&` | 16,343 bytes (escaped to 6 bytes each) | 94,818 bytes (v2 does not escape them) |
 | control characters | 16,343 bytes | 15,803 bytes |
 
-The broker accepts commands of at most 64 KiB (`MaxInputLen`). The hybrid
-signature costs about 3.2 KB of command length (4.3 KB of envelope), so an
-ordinary command of any length the broker accepts fits in both formats; a
-64 KiB command elevated with `sudo` makes a v2 envelope of about 92 KB.
-Only a command packed with characters that JSON escapes (control characters,
-and in v1 also `<`, `>`, `&`) reaches the envelope limit first, in both
-formats. If one does, put the payload in a file on the host and run that.
+What works end to end is the smaller of limit 1 and that table:
+
+| Command made of | v1 | v2 |
+|---|---|---|
+| plain characters | 65,536 bytes (limit 1) | 65,536 bytes (limit 1) |
+| `<`, `>` or `&` | 16,343 bytes (limit 3) | 65,536 bytes (limit 1) |
+| control characters | 16,343 bytes (limit 3) | 15,803 bytes (limit 3) |
+
+Elevating with `sudo` wraps the command and lowers the envelope figures a little;
+a 64 KiB command elevated with `sudo` makes a v2 envelope of about 92 KB. If a
+payload does not fit, put it in a file on the host and run that.
 
 ---
 
