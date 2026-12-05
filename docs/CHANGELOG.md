@@ -63,6 +63,16 @@
   image only copies the prebuilt per-arch binaries (no `RUN`), so the
   multi-arch build executes nothing foreign and never needed emulation.
 
+### Documentation
+- **What is and is not post-quantum (#869)** — THREAT_MODEL.md has a new gap
+  (#15) for quantum adversaries. Key exchange in transit, the only threat that
+  applies today (traffic recorded now, decrypted later), is covered on internal
+  TLS and on SSH to hosts with OpenSSH 9.9 or later; TLS with third-party
+  clients depends on their stack; nothing is encrypted at rest. Every signature
+  is still classical: the audit log is the long-lived one (hybrid checkpoints
+  planned), and a post-quantum SSH CA is blocked upstream. The summary table
+  gains both rows, and OPERATIONS.md warns against `GODEBUG=tlsmlkem=0`.
+
 ### Internal
 - **`gorilla/websocket` bumped for GO-2026-6278** — the WebSocket client used
   by the Slack approval bridge (indirectly, through `slack-go` socketmode)

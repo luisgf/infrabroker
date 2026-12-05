@@ -212,6 +212,14 @@ any route change.
 > (`ssh-mldsa44-ed25519@openssh.com`) in sshd. The broker cannot parse that
 > key type, so pinning it breaks every connection to the host.
 
+> **TLS:** the internal TLS links need no configuration: they are
+> post-quantum (`X25519MLKEM768`) or fail. Do not set `GODEBUG=tlsmlkem=0` in
+> a unit file, container image or environment: on a server it drops the
+> hybrid for every client, and on the broker, control plane, `broker-ctl` or
+> `approval-bridge` it makes every internal connection fail. What is and is not
+> post-quantum is summarised in
+> [THREAT_MODEL.md § Post-quantum](THREAT_MODEL.md#15-post-quantum-key-exchange-is-covered-signatures-are-classical).
+
 ### 2.1 Adding a Kubernetes cluster (optional)
 
 The signer can also broker Kubernetes access (credential-broker; see
