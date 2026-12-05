@@ -85,8 +85,10 @@ type Config struct {
 	AuditPQKey string `json:"audit_pq_key,omitempty"`
 	// AuditCheckpointEntries: records between two checkpoints (default 1000).
 	AuditCheckpointEntries int `json:"audit_checkpoint_entries,omitempty"`
-	// AuditCheckpointSeconds: a checkpoint is also written this often while
-	// records keep arriving (default 900 = 15 min).
+	// AuditCheckpointSeconds: no record stays uncovered longer than this after
+	// the previous checkpoint, even if the log then goes quiet (default 900 =
+	// 15 min). Signed into every checkpoint: `audit verify --pq-key` fails an
+	// uncovered tail once this plus a 2-minute grace has passed.
 	AuditCheckpointSeconds int `json:"audit_checkpoint_seconds,omitempty"`
 
 	// AuditFailMode governs what happens when the audit log cannot be written.

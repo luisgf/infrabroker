@@ -53,6 +53,28 @@
   `crypto/mldsa`, through `internal/pqsig`, which now serves both parameter
   sets: ML-DSA-44 for sealed-exec envelopes, ML-DSA-65 for the audit
   checkpoints.
+- **Audit checkpoints: the time cadence is now verifiable (#884)** — with the
+  first version of the checkpoints, a forger of Ed25519 could rewrite the
+  newest records, re-sign the chain and delete the checkpoints at or after the
+  rewrite, and `audit verify --pq-key` still passed as long as fewer than
+  `every` (1000) records followed the newest checkpoint left: on a quiet log,
+  weeks of history. Each checkpoint now also signs its period (`period_ms`,
+  from `audit_checkpoint_seconds`), the writer keeps it (records that arrive
+  in a period are checkpointed when it ends, even if the log then goes quiet,
+  and the first record after a quiet period is checkpointed as it is
+  written), and the verifier **fails** when records follow the newest
+  checkpoint although its signed time plus its period plus a 2-minute grace
+  has passed by the verifier's clock. The error says what it means: removed
+  checkpoints, a service that stopped uncleanly and has not restarted (its
+  next start covers the tail), or failing checkpoint writes. The forgeable
+  window shrinks to the last `audit_checkpoint_seconds` + 2 minutes of
+  activity; a consistent truncation of the log and its sidecar back to a
+  checkpoint, with nothing after it, is still only visible against the
+  off-host copy. A copy of a live log taken earlier legitimately ends in such
+  a tail: verify it with the new `--accept-stale-tail`, which says that it
+  accepted the tail on request. The checkpoint format changed in place
+  (unreleased): checkpoints written by a pre-release build of #866 have no
+  `period_ms` and no longer verify.
 - **TLS servers report classical key exchanges per caller, and can require the
   post-quantum hybrids (#878)** — the signer, control plane, `serve-http` and
   `serve-mcp-http` accept classical TLS key exchanges on purpose, but nothing

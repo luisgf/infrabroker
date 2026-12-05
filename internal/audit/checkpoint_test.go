@@ -86,11 +86,17 @@ func readCheckpointFile(t *testing.T, path string) []Checkpoint {
 	return out
 }
 
-// verifyFile runs VerifyFileCheckpoints and collects the reports.
+// verifyCP runs VerifyFileCheckpoints now, strict, and collects the reports.
 func verifyCP(t *testing.T, path string, pq *mldsa.PublicKey) (int, []string, CheckpointReport) {
 	t.Helper()
+	return verifyCPOpts(t, path, pq, CheckpointOptions{})
+}
+
+// verifyCPOpts is verifyCP with explicit options (the clock, the archive flag).
+func verifyCPOpts(t *testing.T, path string, pq *mldsa.PublicKey, opts CheckpointOptions) (int, []string, CheckpointReport) {
+	t.Helper()
 	var msgs []string
-	total, errs, rep := VerifyFileCheckpoints(path, testPub(), pq, func(f string, a ...any) {
+	total, errs, rep := VerifyFileCheckpoints(path, testPub(), pq, opts, func(f string, a ...any) {
 		msgs = append(msgs, fmt.Sprintf(f, a...))
 	})
 	if errs != len(msgs) {
@@ -309,6 +315,14 @@ func TestCheckpointTamper(t *testing.T) {
 		{"checkpoint field changed after signing", func(t *testing.T, path string) {
 			mutateLastCheckpoint(t, path, func(c *Checkpoint) { c.Every = 1000 })
 		}, "invalid checkpoint"},
+		{"period changed after signing", func(t *testing.T, path string) {
+			mutateLastCheckpoint(t, path, func(c *Checkpoint) { c.PeriodMS *= 1000 })
+		}, "invalid checkpoint"},
+		{"checkpoint without a period, both signatures valid", func(t *testing.T, path string) {
+			// A checkpoint must sign its time promise: one without it (the
+			// pre-#884 format) is refused, never read as a default period.
+			appendSignedCheckpoint(t, path, func(c *Checkpoint) { c.PeriodMS = 0 })
+		}, "period_ms=0"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -332,11 +346,24 @@ func TestCheckpointTamper(t *testing.T) {
 // given keys and appends it to the sidecar.
 func appendForgedCheckpoint(t *testing.T, path string, ed ed25519.PrivateKey, pq *mldsa.PrivateKey) {
 	t.Helper()
+	appendCheckpointWith(t, path, ed, pq, func(*Checkpoint) {})
+}
+
+// appendSignedCheckpoint appends a checkpoint over the log's real head signed
+// with the real keys, after mutate changed its fields.
+func appendSignedCheckpoint(t *testing.T, path string, mutate func(*Checkpoint)) {
+	t.Helper()
+	appendCheckpointWith(t, path, testKey(), testPQKey(t, 7), mutate)
+}
+
+func appendCheckpointWith(t *testing.T, path string, ed ed25519.PrivateKey, pq *mldsa.PrivateKey, mutate func(*Checkpoint)) {
+	t.Helper()
 	entries := readEntries(t, path)
 	last := entries[len(entries)-1]
 	sum := sha256.Sum256(last.raw)
 	c := Checkpoint{Type: checkpointType, Version: checkpointVersion, Seq: last.e.Seq,
-		Head: hex.EncodeToString(sum[:]), Time: time.Now().UTC(), Every: 1 << 30, Reason: "shutdown"}
+		Head: hex.EncodeToString(sum[:]), Time: time.Now().UTC(), Every: 1 << 30, PeriodMS: 3600000, Reason: "shutdown"}
+	mutate(&c)
 	edSig, pqSig, err := signHybrid(ed, pq, c.signedBytes())
 	if err != nil {
 		t.Fatal(err)
@@ -407,7 +434,7 @@ func TestCheckpointNeedsEd25519Key(t *testing.T) {
 	t.Parallel()
 	path := writeCheckpointedLog(t, 3, 2)
 	var msgs []string
-	_, errs, _ := VerifyFileCheckpoints(path, nil, testPQKey(t, 7).PublicKey(), func(f string, a ...any) {
+	_, errs, _ := VerifyFileCheckpoints(path, nil, testPQKey(t, 7).PublicKey(), CheckpointOptions{}, func(f string, a ...any) {
 		msgs = append(msgs, fmt.Sprintf(f, a...))
 	})
 	if errs == 0 {
@@ -445,7 +472,7 @@ func TestCheckpointRotation(t *testing.T) {
 		}
 	}
 	var msgs []string
-	total, errs, rep := VerifySegmentsCheckpoints(path, testPub(), pq, func(f string, a ...any) {
+	total, errs, rep := VerifySegmentsCheckpoints(path, testPub(), pq, CheckpointOptions{}, func(f string, a ...any) {
 		msgs = append(msgs, fmt.Sprintf(f, a...))
 	})
 	if total != 30 || errs != 0 || rep.Unprotected != 0 || rep.LastFile != path || rep.Sidecars != len(segments) {
@@ -456,7 +483,7 @@ func TestCheckpointRotation(t *testing.T) {
 	// although the cadence (every 1000) alone would not notice.
 	os.Remove(segments[1] + CheckpointSuffix)
 	msgs = nil
-	_, errs, _ = VerifySegmentsCheckpoints(path, testPub(), pq, func(f string, a ...any) {
+	_, errs, _ = VerifySegmentsCheckpoints(path, testPub(), pq, CheckpointOptions{}, func(f string, a ...any) {
 		msgs = append(msgs, fmt.Sprintf(f, a...))
 	})
 	if errs == 0 {
@@ -465,7 +492,7 @@ func TestCheckpointRotation(t *testing.T) {
 	wantReport(t, msgs, "rotation writes one")
 }
 
-// TestCheckpointIntervalTicker: a quiet log is checkpointed by the timer.
+// TestCheckpointIntervalTicker: a quiet log is checkpointed by the idle flusher.
 func TestCheckpointIntervalTicker(t *testing.T) {
 	t.Parallel()
 	path := filepath.Join(t.TempDir(), "audit.log")
@@ -584,7 +611,7 @@ func TestCheckpointLateReRead(t *testing.T) {
 		os.WriteFile(sidecar, full, 0o600) // the writer catches up
 		return total, errs
 	}
-	_, errs, rep := verifyWithCheckpoints([]string{path}, "", testPub(), pq, reportf, walk)
+	_, errs, rep := verifyWithCheckpoints([]string{path}, "", testPub(), pq, CheckpointOptions{}, reportf, walk)
 	if errs != 0 || rep.LastSeq != 9 || rep.Unprotected != 0 {
 		t.Fatalf("errs=%d reports=%q rep=%+v", errs, msgs, rep)
 	}
