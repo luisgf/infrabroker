@@ -35,6 +35,7 @@ import (
 	"github.com/luisgf/infrabroker/internal/k8s"
 	"github.com/luisgf/infrabroker/internal/monitor"
 	"github.com/luisgf/infrabroker/internal/oauth"
+	"github.com/luisgf/infrabroker/internal/pqsig"
 	"github.com/luisgf/infrabroker/internal/redact"
 	"github.com/luisgf/infrabroker/internal/sealed"
 	"github.com/luisgf/infrabroker/internal/signer"
@@ -178,6 +179,13 @@ type Config struct {
 	// (runbook in docs/OPERATIONS.md § 2.2). Absent = sealed exec unavailable
 	// (the default).
 	EnvelopeKey string `json:"envelope_key,omitempty"`
+
+	// EnvelopeMLDSAKey is the path to the 32-byte ML-DSA-44 seed that, together
+	// with envelope_key, signs v2 (hybrid) sealed-exec envelopes (#867). Required
+	// when any host sets envelope_version 2. The signer logs the pinned-pair line
+	// ("mldsa44-ed25519 <base64>") to pin on those hosts; broker-ctl envelope
+	// pubkey --seed … --mldsa-seed … derives it offline. Absent = v1 only.
+	EnvelopeMLDSAKey string `json:"envelope_mldsa_key,omitempty"`
 
 	// EndUserOIDC configures signer-side re-validation of the end user's OIDC
 	// bearer token (#143). When set, callers opted in via
@@ -768,6 +776,9 @@ func attachEnvelopeKey(local *signer.Local, cfg *Config) error {
 		if len(sealedHosts) > 0 {
 			return fmt.Errorf("hosts %v set sealed_exec but envelope_key is not configured (#144)", sealedHosts)
 		}
+		if cfg.EnvelopeMLDSAKey != "" {
+			return fmt.Errorf("envelope_mldsa_key is set without envelope_key: a v2 envelope is signed by both (#867)")
+		}
 		return nil
 	}
 	seed, err := os.ReadFile(cfg.EnvelopeKey)
@@ -778,18 +789,62 @@ func attachEnvelopeKey(local *signer.Local, cfg *Config) error {
 	if err != nil {
 		return err
 	}
-	local.WithEnvelopeKey(key)
-	if len(sealedHosts) == 0 {
-		log.Printf("warning: envelope_key is configured but no host sets sealed_exec — sealed exec is inert (#144)")
-		return nil
-	}
 	pub, ok := key.Public().(ed25519.PublicKey)
 	if !ok {
 		return fmt.Errorf("envelope key: unexpected public key type %T", key.Public())
 	}
+	local.WithEnvelopeKey(key)
+	v2Hosts := envelopeV2HostNames(cfg.Hosts)
+	pairLine, err := attachEnvelopeMLDSAKey(local, cfg, pub, v2Hosts)
+	if err != nil {
+		return err
+	}
+	if len(sealedHosts) == 0 {
+		log.Printf("warning: envelope_key is configured but no host sets sealed_exec — sealed exec is inert (#144)")
+		return nil
+	}
 	log.Printf("sealed exec: %d host(s) %v; envelope public key (pin this on those hosts): %s",
 		len(sealedHosts), sealedHosts, sealed.PublicKeyString(pub))
+	if pairLine != "" {
+		log.Printf("sealed exec v2: %d host(s) %v use envelope_version 2; envelope key pair (pin this line on hosts that take v2): %s",
+			len(v2Hosts), v2Hosts, pairLine)
+	}
 	return nil
+}
+
+// attachEnvelopeMLDSAKey loads the ML-DSA-44 half of the v2 envelope key
+// (#867) and returns the pinned-pair line for it, or "" when none is
+// configured. A host with envelope_version 2 and no ML-DSA key fails the load:
+// the signer must never quietly mint v1 for a host whose shim may require v2.
+func attachEnvelopeMLDSAKey(local *signer.Local, cfg *Config, edPub ed25519.PublicKey, v2Hosts []string) (string, error) {
+	if cfg.EnvelopeMLDSAKey == "" {
+		if len(v2Hosts) > 0 {
+			return "", fmt.Errorf("hosts %v set envelope_version 2 but envelope_mldsa_key is not configured (#867)", v2Hosts)
+		}
+		return "", nil
+	}
+	seed, err := os.ReadFile(cfg.EnvelopeMLDSAKey)
+	if err != nil {
+		return "", fmt.Errorf("reading envelope ML-DSA key: %w", err)
+	}
+	ml, err := pqsig.KeyFromSeed(seed)
+	if err != nil {
+		return "", fmt.Errorf("envelope_mldsa_key: %w", err)
+	}
+	local.WithEnvelopeMLDSAKey(ml)
+	return sealed.PairString(edPub, ml.PublicKey()), nil
+}
+
+// envelopeV2HostNames lists the sealed hosts set to envelope_version 2, sorted.
+func envelopeV2HostNames(hosts signer.PolicyTable) []string {
+	var out []string
+	for name, hp := range hosts {
+		if hp.SealedExec && hp.EnvelopeVersion == sealed.Version2 {
+			out = append(out, name)
+		}
+	}
+	sort.Strings(out)
+	return out
 }
 
 // sealedHostNames lists the hosts with sealed_exec, sorted for a stable message.

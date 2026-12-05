@@ -28,8 +28,9 @@ import (
 )
 
 const (
-	// pubKeyPath is where the pinned envelope public key lives (the one-line
-	// base64 the signer logs at startup). Deliberately a FIXED path, never
+	// pubKeyPath is where the pinned envelope public key(s) live (the one-line
+	// forms the signer logs at startup; format in internal/sealed/pinned.go).
+	// Deliberately a FIXED path, never
 	// overridable by the environment: sshd can be configured to pass
 	// client-supplied variables (AcceptEnv / PermitUserEnvironment), so an env-var
 	// override would let the very broker this shim defends against point it at a
@@ -101,11 +102,17 @@ func authorize(pubPath, nonces, expectedHost, wire string, now time.Time) (strin
 	// incoming key keeps running while the signer is switched over. This file is
 	// re-read on every exec (sshd runs a fresh shim per channel), so appending a
 	// key takes effect on the very next command — no restart, no signal.
-	pubs, err := sealed.ParsePublicKeys(string(raw))
+	//
+	// It is also where the host's envelope FORMAT policy lives (#867): a bare
+	// line is a v1 (Ed25519) key, a "mldsa44-ed25519" line is a v2 hybrid pair,
+	// and "min-version 2" refuses v1 outright. The policy comes only from this
+	// root-owned file, never from the envelope, so a broker cannot downgrade a
+	// host that has dropped v1.
+	pinned, err := sealed.ParsePinned(string(raw))
 	if err != nil {
 		return "", err
 	}
-	env, err := sealed.VerifyAny(pubs, wire, expectedHost, now)
+	env, err := sealed.VerifyPinned(pinned, wire, expectedHost, now)
 	if err != nil {
 		return "", err
 	}

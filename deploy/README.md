@@ -267,7 +267,15 @@ comments allowed), which is what makes an envelope-key rotation a no-downtime
 operation: `--add-pubkey` for the overlap, `--pubkey` to collapse back to one.
 **Upgrade the shim on every sealed host before appending a second key** — a shim
 older than v3.1.0 reads the file as a single key and fails closed on two lines.
-The step-by-step runbook, including the emergency path, is in
+
+A line `mldsa44-ed25519 <base64>` pins a **v2 key pair** (Ed25519 + ML-DSA-44)
+for the hybrid-signed v2 envelope (#867). It verifies v2 envelopes only, and a
+bare line verifies v1 only. Upgrade the shim before pinning a pair, for the same
+reason: an older shim fails closed on a pair line. `--check` reports whether the
+host still accepts v1 envelopes, and `--require-v2` ends the migration by
+removing the v1 keys and writing `min-version 2`.
+The step-by-step runbooks (rotation, the emergency path, and the v1 → v2
+migration with its shim-first order) are in
 [OPERATIONS.md § 2.2](../docs/OPERATIONS.md).
 
 ## Upgrades

@@ -56,6 +56,17 @@
   // docs/OPERATIONS.md section 2.2. Empty = sealed exec unavailable (default).
   "envelope_key": "",
 
+  // Envelope v2 (#867): path to a 32-byte ML-DSA-44 seed (exactly 32 bytes,
+  // e.g. head -c 32 /dev/urandom). With it, a sealed host that sets
+  // "envelope_version": 2 gets envelopes signed by BOTH envelope_key (Ed25519)
+  // and this key, which its shim accepts only if both signatures verify against
+  // the pinned pair ("mldsa44-ed25519 <base64>", logged at startup and printed by
+  // broker-ctl envelope pubkey --seed ... --mldsa-seed ...). Hosts without
+  // envelope_version keep getting v1, which every shim accepts. Order: upgrade the
+  // host's shim and pin the pair FIRST, then set envelope_version 2 on the host,
+  // then install-shim.sh --require-v2 on it. Empty = v1 only (default).
+  "envelope_mldsa_key": "",
+
   // What happens when the audit log cannot be written. "closed" (default): the
   // sign request is denied with 500 "audit unavailable" — no signed record, no
   // certificate (the availability trade: a full disk stops issuance until fixed;

@@ -247,9 +247,10 @@ host's sudoers/principal allow.
   at startup), checks it is bound to *this* host, enforces the expiry, claims the
   nonce once, and refuses to execute anything unsigned. Per-command authorization
   therefore survives a fully compromised broker — structurally out of reach for
-  end-to-end-tunnel products, which keep no signer in the command path. The
-  elevation prefix travels *inside* the signed envelope, so the shim (not the
-  broker) applies sudo.
+  end-to-end-tunnel products, which keep no signer in the command path. A host
+  can opt into envelope v2, signed by Ed25519 and ML-DSA-44 together (gap #15).
+  The elevation prefix travels *inside* the signed envelope, so the shim (not
+  the broker) applies sudo.
   On a sealed host **every** certificate is pinned — either to the exact one-shot
   command or to the shim — including bastion-role certs, so a compromised broker
   cannot ask for a role whose cert carries no `force-command` and get a free shell.
@@ -268,6 +269,12 @@ host's sudoers/principal allow.
     cannot stretch the window.
   - Commands run via `/bin/sh -c`, not the account's login shell — a command
     relying on a login-shell dialect (a bashism) may need an explicit interpreter.
+  - The envelope reaches the shim as `$SSH_ORIGINAL_COMMAND`, a single
+    environment string that Linux caps at 128 KiB, so the signer refuses an
+    envelope over 131,050 bytes at the preflight. Plain commands up to the
+    broker's 64 KiB cap fit in both formats; a command dense in characters JSON
+    escapes can hit the cap sooner (`docs/OPERATIONS.md`, *Command length on a
+    sealed host*).
   - Turning `sealed_exec` on does **not** seal sessions that are already open:
     OpenSSH validates a certificate only at authentication, so pre-existing
     sessions keep their unpinned cert until they are closed. Close them (or use the
@@ -743,12 +750,13 @@ exchange:
 
 **Signatures (forgery).** These only matter once a quantum computer exists,
 and an attacker then needs the public key, not recorded traffic. Every
-signature in the system is classical today:
+signature in the system is classical today, except the sealed-exec envelope on
+hosts that opt into v2:
 
 | Signature | Algorithm | Lifetime of what it protects |
 |---|---|---|
 | SSH CA (user certificates) | Ed25519 / ECDSA / RSA | certificate ≤ 15 min, but the CA key is long-lived and trusted by every host |
-| Sealed-exec envelope | Ed25519 | 30 s by default, 5 min at most |
+| Sealed-exec envelope | v1: Ed25519; v2 (opt-in per host): Ed25519 **and** ML-DSA-44 | 30 s by default, 5 min at most |
 | Internal PKI (`init`) | Ed25519 X.509 | the life of the deployment's certificates |
 | Audit log | Ed25519 per record + SHA-256 chain | **years**: the log is evidence |
 | OIDC tokens | the IdP's keys | outside our control |
@@ -765,10 +773,19 @@ signature in the system is classical today:
   `ssh-mldsa44-ed25519@openssh.com`, and Azure Key Vault has no post-quantum
   keys (#868).
 - **Sealed-exec envelopes:** short-lived, so a forger must break the key live.
-  Planned: a v2 envelope with a hybrid signature (#867).
+  Envelope v2 (#867) carries a hybrid signature: Ed25519 and ML-DSA-44 over the
+  same bytes, with the version bound into what is signed, accepted only if both
+  verify against the two halves of one pinned pair. It is opt-in per host
+  (`envelope_version: 2` on the signer, the pair pinned on the host). A host is
+  protected only once it also **refuses v1**: while it pins a v1 key, a forger of
+  Ed25519 can send it a v1 envelope instead, so the downgrade is closed on the
+  host (`install-shim.sh --require-v2` writes `min-version 2`), not by the
+  envelope. `install-shim.sh --check` warns while a host still accepts v1. See
+  [OPERATIONS.md § Envelope v2](OPERATIONS.md#envelope-v2-hybrid-ed25519--ml-dsa-signatures).
 - **Internal PKI:** low priority, because the key exchange already protects
   confidentiality and a forged certificate is only useful live.
-- The ML-DSA items need Go 1.27 (#863).
+- The ML-DSA items need Go 1.27 (#863); they use only the standard library's
+  `crypto/mldsa`.
 
 **Operator actions:**
 - Upgrade target hosts to OpenSSH ≥ 9.9 (10.x preferred) and set
@@ -795,7 +812,7 @@ signature in the system is classical today:
 | Compromised agent, Kubernetes actions | **Partial** — layer-A default-deny action policy + approval; layer-B is the SA's RBAC (a bound token grants the SA's whole RBAC for its TTL, not one call — gap #10) |
 | Audit-log tail truncation by a writer of the log directory | **Accepted residual** — interior tampering is detected, newest-record loss is not; ship off-host and compare (gap #14) |
 | Recorded traffic decrypted later by a quantum adversary | **Mitigated** on internal TLS; **partial** on SSH (needs OpenSSH ≥ 9.9 on the host, enforceable with `require_pq_kex`), on Kubernetes (needs an API server built with Go ≥ 1.24, enforceable per cluster with `require_pq_kex`) and on TLS with third-party clients (gap #15; observable per caller, enforceable with `require_pq_tls`) |
-| Signatures forged by a quantum adversary | **Open** — all signatures are classical; the audit log is the long-lived one, the SSH CA is blocked upstream (gap #15) |
+| Signatures forged by a quantum adversary | **Open** — all signatures are classical except sealed-exec envelopes on hosts that opt into v2 and refuse v1; the audit log is the long-lived one, the SSH CA is blocked upstream (gap #15) |
 | Signer/operator compromise | **Out of scope** — trusted root |
 
 The credential-custody story is strong and complete. The action-control story is
