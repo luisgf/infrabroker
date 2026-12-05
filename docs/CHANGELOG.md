@@ -53,6 +53,16 @@
   handshake instead. The servers are unchanged: they still prefer the hybrid
   and still accept classical third-party clients such as `curl` on
   OpenSSL < 3.5. Tests pin both halves.
+- **`GODEBUG=tlsmlkem=0` is now reported instead of surfacing as a bare
+  handshake error (#865)** — the setting removes the post-quantum key
+  exchanges from Go's TLS defaults. The internal TLS clients (broker, control
+  plane → signer, `broker-ctl`, `approval-bridge`) already failed closed under
+  it, but only at the first request and with a generic handshake error; they
+  now refuse to build their TLS configuration with an error naming the
+  setting. The signer, control plane and broker HTTP servers still start (so
+  third-party clients keep working) but log a warning that they will not
+  negotiate a post-quantum key exchange. The check honours both the
+  environment and any default compiled into the binary.
 
 ### Fixed
 - **The release job no longer runs a floating privileged binfmt image (#836)** —

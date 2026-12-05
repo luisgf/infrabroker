@@ -215,8 +215,9 @@ any route change.
 > **TLS:** the internal TLS links need no configuration: they are
 > post-quantum (`X25519MLKEM768`) or fail. Do not set `GODEBUG=tlsmlkem=0` in
 > a unit file, container image or environment: on a server it drops the
-> hybrid for every client, and on the broker, control plane, `broker-ctl` or
-> `approval-bridge` it makes every internal connection fail. What is and is not
+> hybrid for every client (the server logs a warning at startup), and the
+> broker, control plane, `broker-ctl` and `approval-bridge` refuse to start
+> with an error naming the setting. What is and is not
 > post-quantum is summarised in
 > [THREAT_MODEL.md § Post-quantum](THREAT_MODEL.md#15-post-quantum-key-exchange-is-covered-signatures-are-classical).
 
