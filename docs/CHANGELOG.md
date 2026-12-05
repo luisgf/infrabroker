@@ -82,6 +82,20 @@
   is still classical: the audit log is the long-lived one (hybrid checkpoints
   planned), and a post-quantum SSH CA is blocked upstream. The summary table
   gains both rows, and OPERATIONS.md warns against `GODEBUG=tlsmlkem=0`.
+- **Microsoft Entra ID as the OIDC issuer** — OPERATIONS §6 gains a verified recipe
+  for running the HTTP frontend and the signer's `end_user_oidc` against Entra ID,
+  for humans (MCP client, authorization code + PKCE) and agents (client_credentials)
+  on the same frontend. It covers the objects to create (`az` commands), the config
+  values and why each differs from the Keycloak defaults: v2 issuer, `aud` = the API
+  app id rather than `resource_url`, `user_claim: "oid"`, a 5400 s token age, no
+  `required_scopes` for app-only tokens, and group object ids in the hosts' `groups`.
+  It also covers the MCP-client setup (no dynamic registration, explicit scope) and
+  the failure and revocation behaviour.
+- **`end_user_oidc.audience` must mirror the frontend's `oauth.audience`** — the
+  `signer.example.json` and `end_user_oidc` field comments said it must equal the
+  frontend's `resource_url`. That is the wrong value on IdPs whose `aud` is not the
+  resource URL: on Entra ID it is the API app's client id. Following the old comment
+  there made the signer reject every token.
 
 ### Internal
 - **`gorilla/websocket` bumped for GO-2026-6278** — the WebSocket client used

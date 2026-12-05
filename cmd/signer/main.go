@@ -177,8 +177,9 @@ type Config struct {
 	// derived from the verified JWT (forwarded by the HTTP frontend) instead of
 	// trusted verbatim — closing THREAT_MODEL gap #2. Absent = the feature is off
 	// and any caller that sets require_verified_end_user fails closed. The
-	// audience MUST match the HTTP frontend's resource_url, or aud validation
-	// rejects every token; issuer/user_claim/groups_claim/context_claim SHOULD
+	// audience MUST equal the HTTP frontend's oauth.audience (the aud the IdP
+	// puts in the frontend's tokens), or aud validation rejects every token;
+	// issuer/user_claim/groups_claim/context_claim SHOULD
 	// mirror the frontend's oauth block so the signer derives the same identity,
 	// groups and attribution context.
 	EndUserOIDC *EndUserOIDCConfig `json:"end_user_oidc,omitempty"`
@@ -193,7 +194,9 @@ type EndUserOIDCConfig struct {
 	// discovery + JWKS are fetched from it. Mirror the frontend's oauth.issuer.
 	Issuer string `json:"issuer"`
 	// Audience is the expected value of the aud claim. It MUST equal the HTTP
-	// frontend's resource_url, or aud validation rejects every token.
+	// frontend's oauth.audience, or aud validation rejects every token. That is
+	// the aud the IdP issues for the frontend: often its resource_url, but on
+	// Microsoft Entra ID (v2 tokens) the API app's client id.
 	Audience string `json:"audience"`
 	// RequiredScopes are the scopes the token must carry; the signer enforces
 	// them on its own re-validation (VerifyEndUser), independently of the
