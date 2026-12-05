@@ -695,6 +695,74 @@ newest rotated segment(s) together with the active file all verify clean.
 - **Future work (not a commitment):** a head anchor stored outside the log
   directory.
 
+### 15. Post-quantum: key exchange is covered, signatures are classical
+
+A quantum adversary matters in two different ways, and the system is in a
+different place on each. The roadmap is tracked in #862.
+
+**Confidentiality in transit (harvest now, decrypt later).** This is the only
+threat that applies before a quantum computer exists: traffic recorded today
+could be decrypted later. It is covered wherever our code chooses the key
+exchange:
+
+- **Internal TLS** (broker, control plane, `broker-ctl` and `approval-bridge`
+  → signer / control plane): our clients offer only the ML-KEM hybrids, so the
+  link is post-quantum or the handshake fails (see
+  [Broker → signer](#broker--signer-and-via-control-plane)).
+- **TLS servers and the Kubernetes client:** Go's defaults, which negotiate
+  `X25519MLKEM768` when the peer supports it and fall back to a classical
+  exchange otherwise. Our own clients always get the hybrid; a third-party
+  client (`curl`, an agent on the `mcp-broker-http` frontend) gets it only if
+  its TLS stack supports it, and the Kubernetes API server decides for the
+  Kubernetes client.
+- **Broker → host SSH:** `mlkem768x25519-sha256` is offered first and is
+  negotiated by OpenSSH ≥ 9.9. An older sshd falls back to
+  `curve25519-sha256`: the broker does not implement `sntrup761x25519-sha512`,
+  the post-quantum default of OpenSSH 9.0–9.8. The audit log records the
+  exchange negotiated per hop (`ssh_kex`), and `require_pq_kex` on a host
+  refuses the fallback. See
+  [OPERATIONS.md § Post-quantum key exchange](OPERATIONS.md#post-quantum-key-exchange-require_pq_kex).
+- **At rest:** nothing is encrypted at rest, so there is no stored ciphertext
+  to migrate. Protecting the state DB, the audit log and the key files is a
+  matter of file permissions and disk encryption, not of this system.
+
+**Signatures (forgery).** These only matter once a quantum computer exists,
+and an attacker then needs the public key, not recorded traffic. Every
+signature in the system is classical today:
+
+| Signature | Algorithm | Lifetime of what it protects |
+|---|---|---|
+| SSH CA (user certificates) | Ed25519 / ECDSA / RSA | certificate ≤ 15 min, but the CA key is long-lived and trusted by every host |
+| Sealed-exec envelope | Ed25519 | 30 s by default, 5 min at most |
+| Internal PKI (`init`) | Ed25519 X.509 | the life of the deployment's certificates |
+| Audit log | Ed25519 per record + SHA-256 chain | **years**: the log is evidence |
+| OIDC tokens | the IdP's keys | outside our control |
+
+- **Audit log:** the one long-lived signature. An attacker who can forge
+  Ed25519 can re-sign a rewritten suffix of the chain; the SHA-256 chaining
+  does not stop that. Planned: hybrid Ed25519 + ML-DSA checkpoints over the
+  chain head (#866). Shipping the log off-host to WORM storage (gap #14)
+  already protects past records against a later forger.
+- **SSH CA:** a forger with the CA key could mint certificates for any
+  principal. The 15-minute cap does not help here: it bounds a leaked
+  certificate, not a broken CA key. A post-quantum CA is **blocked upstream**:
+  `golang.org/x/crypto/ssh` does not implement OpenSSH's
+  `ssh-mldsa44-ed25519@openssh.com`, and Azure Key Vault has no post-quantum
+  keys (#868).
+- **Sealed-exec envelopes:** short-lived, so a forger must break the key live.
+  Planned: a v2 envelope with a hybrid signature (#867).
+- **Internal PKI:** low priority, because the key exchange already protects
+  confidentiality and a forged certificate is only useful live.
+- The ML-DSA items need Go 1.27 (#863).
+
+**Operator actions:**
+- Upgrade target hosts to OpenSSH ≥ 9.9 (10.x preferred) and set
+  `require_pq_kex` where the link must not fall back.
+- Keep pinning the host's **Ed25519** key: the broker cannot parse
+  `ssh-mldsa44-ed25519@openssh.com` host keys, so pinning one breaks every
+  connection to that host.
+- Do not set `GODEBUG=tlsmlkem=0` in a unit file, image or environment.
+
 ---
 
 ## Summary
@@ -708,6 +776,8 @@ newest rotated segment(s) together with the active file all verify clean.
 | Stolen cert reuse within TTL | **Accepted risk** — no revocation; bounded by minutes-long TTL |
 | Compromised agent, Kubernetes actions | **Partial** — layer-A default-deny action policy + approval; layer-B is the SA's RBAC (a bound token grants the SA's whole RBAC for its TTL, not one call — gap #10) |
 | Audit-log tail truncation by a writer of the log directory | **Accepted residual** — interior tampering is detected, newest-record loss is not; ship off-host and compare (gap #14) |
+| Recorded traffic decrypted later by a quantum adversary | **Mitigated** on internal TLS; **partial** on SSH (needs OpenSSH ≥ 9.9 on the host, enforceable with `require_pq_kex`) and on TLS with third-party clients (gap #15) |
+| Signatures forged by a quantum adversary | **Open** — all signatures are classical; the audit log is the long-lived one, the SSH CA is blocked upstream (gap #15) |
 | Signer/operator compromise | **Out of scope** — trusted root |
 
 The credential-custody story is strong and complete. The action-control story is
