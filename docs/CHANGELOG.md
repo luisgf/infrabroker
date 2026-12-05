@@ -3,6 +3,31 @@
 ## [Unreleased]
 
 ### Added
+- **Sealed-exec envelope v2 with a hybrid Ed25519 + ML-DSA-44 signature
+  (#867)** — a v2 envelope is signed by the envelope's Ed25519 key and by a new
+  ML-DSA-44 key (`envelope_mldsa_key`, a 32-byte seed) over the same bytes,
+  under the new domain prefix `infrabroker-sealed-exec-v2`, and
+  `infrabroker-shim` runs it only if both signatures verify against the two
+  halves of one pinned pair. The pinned-key file gains a pair line
+  (`mldsa44-ed25519 <base64>`, both public keys as one token, so halves of
+  different pinned keys cannot be combined) and a `min-version 2` directive.
+  A bare v1 line verifies v1 only and a pair verifies v2 only. The format is
+  chosen per host on the signer with `"envelope_version": 2`, and the default
+  stays v1. v1 envelopes are byte-for-byte unchanged. `install-shim.sh --check`
+  warns, without failing, while a host still accepts v1, because that is what
+  a downgrade needs. `--require-v2` removes the v1 keys and writes
+  `min-version 2`, and `--allow-v1` undoes it.
+  `broker-ctl envelope pubkey --mldsa-seed` prints the pair. The ML-DSA code
+  is standard library only (`crypto/mldsa`), behind a small `internal/pqsig`
+  package meant to be shared with the audit checkpoints (#866). The signer now
+  also refuses, at the preflight, a command whose envelope would exceed
+  131,050 bytes (Linux's limit on `$SSH_ORIGINAL_COMMAND`); before, it failed at
+  the host. Plain commands up to the broker's 64 KiB cap fit in both formats.
+  **Upgrade note:** nothing changes until you opt in. Existing hosts keep
+  working after a shim upgrade with no config change. To migrate a host,
+  upgrade its shim **first**, because an older shim refuses v2 envelopes and
+  fails closed on a pair line. Then pin the pair, set `envelope_version 2` on
+  the signer, wait 5 minutes and run `--require-v2` (docs/OPERATIONS.md § 2.2).
 - **TLS servers report classical key exchanges per caller, and can require the
   post-quantum hybrids (#878)** — the signer, control plane, `serve-http` and
   `serve-mcp-http` accept classical TLS key exchanges on purpose, but nothing

@@ -474,6 +474,8 @@ fail the check, but address them before sealing.
 `envelope_key` is **required** as soon as any host is sealed — the signer refuses
 to start otherwise, rather than pin those hosts to a shim whose envelopes nothing
 can sign. `systemctl reload infrabroker-signer` applies it.
+Envelopes are v1 (Ed25519) unless the host also sets `"envelope_version": 2`;
+for the post-quantum format, see *Envelope v2* below.
 
 **About the shim's location.** The certificate's force-command is the bare name
 `infrabroker-shim`, and sshd runs it through the account's login shell as
@@ -637,6 +639,120 @@ operator-side). Commands still in flight under the old key are refused once the
 host collapses to the new pin, which is the point. Do not use `--add-pubkey`
 during an emergency — that would leave the compromised key trusted.
 
+#### Envelope v2: hybrid Ed25519 + ML-DSA signatures
+
+A v1 envelope is signed by Ed25519 alone. A **v2** envelope (#867) is signed
+by Ed25519 **and** ML-DSA-44 over the same bytes, under its own domain prefix
+(`infrabroker-sealed-exec-v2`), and the shim runs it only if **both**
+signatures verify against the two halves of **one** pinned key pair. Forging
+one then means breaking both algorithms
+([THREAT_MODEL](THREAT_MODEL.md) gap #15). The envelope lives 30 seconds, so
+the urgency is low, but this is the cheapest place in the system to be
+post-quantum: we own both ends.
+
+The format a host accepts is decided by its pinned-key file, never by the
+envelope:
+
+| Line in `/etc/infrabroker/envelope.pub` | Verifies |
+|---|---|
+| `<base64 of 32 bytes>` | v1 envelopes only (an Ed25519 key, the format of every file pinned before v2) |
+| `mldsa44-ed25519 <base64 of 1344 bytes>` | v2 envelopes only: the Ed25519 (32 bytes) and ML-DSA-44 (1312 bytes) public keys as **one** token, so the halves of two different pinned keys can never be combined |
+| `min-version 2` | nothing; it refuses v1 outright, and the file is rejected if it also pins a v1 key |
+
+The version is bound into the signed bytes: stripping the ML-DSA signature off a
+v2 envelope does not make it a valid v1 envelope, and relabelling a v1 envelope
+as v2 does not make it valid either.
+
+**What protects a host is refusing v1, not accepting v2.** A forger who can
+break Ed25519 simply sends a v1 envelope to any host that still accepts one. A
+host is post-quantum only once it pins no v1 key (and `min-version 2` keeps it
+that way). `install-shim.sh --check` prints `WARN envelope fmt v1 envelopes are
+ACCEPTED` while that is not the case. The warning does not fail the check,
+because every host installed before v2 is in that state.
+
+The signer chooses the format **per host** with `"envelope_version": 2` in that
+host's policy. The default stays v1, because a shim that predates v2 refuses
+every v2 envelope, and it fails closed on a pinned file holding a pair line.
+**Rollout order, shim first, then signer:**
+
+1. **Upgrade the shim on every sealed host** (`./deploy/install-shim.sh --accounts
+   <acct>`, no key flags). The pinned file is untouched and the host keeps
+   accepting v1, so nothing changes yet.
+2. **On the signer, create the ML-DSA key** (exactly 32 random bytes, as the
+   signer user) and set it next to `envelope_key`. Reload. Hosts still get v1:
+   ```bash
+   sudo -u infrabroker-signer sh -c \
+     'umask 077 && head -c 32 /dev/urandom > /var/lib/infrabroker/signer/envelope-mldsa.seed'
+   ```
+   ```jsonc
+   "envelope_key": "/var/lib/infrabroker/signer/envelope.seed",
+   "envelope_mldsa_key": "/var/lib/infrabroker/signer/envelope-mldsa.seed",
+   ```
+3. **Pin the pair on the host, keeping the v1 key.** Derive the line offline, or
+   read it from the signer's log (`sealed exec v2: … envelope key pair`), which
+   prints it once a host uses v2:
+   ```bash
+   broker-ctl envelope pubkey --seed /var/lib/infrabroker/signer/envelope.seed \
+     --mldsa-seed /var/lib/infrabroker/signer/envelope-mldsa.seed
+   # on the host:
+   ./deploy/install-shim.sh --accounts <acct> --add-pubkey - <<< 'mldsa44-ed25519 <base64>'
+   ```
+   The host now accepts both formats.
+4. **Switch the host to v2 on the signer**: `"envelope_version": 2` in its policy,
+   then reload. Run a command on it. The step is reversible: remove the field and
+   reload.
+5. **Wait at least 5 minutes** (`MaxTTL`, so that v1 envelopes already minted
+   for the host have expired), then **refuse v1 on the host**:
+   ```bash
+   ./deploy/install-shim.sh --accounts <acct> --require-v2
+   ```
+   This removes every v1 key and writes `min-version 2`. From then on the
+   installer refuses to pin a v1 key on that host (`--pubkey` and
+   `--add-pubkey` keep the directive). `--allow-v1` removes it again, as a
+   rollback.
+
+Doing step 4 before step 3 fails closed, it does not downgrade: the host refuses
+every command (exit 126, `no v2 key pair … is pinned`, or a signature error
+from a pre-v2 shim) until the pair is pinned. The signer also refuses to start
+if a host sets `envelope_version 2` and no `envelope_mldsa_key` is configured.
+It never falls back to v1 for that host.
+
+**Rotating a v2 key** works like the v1 rotation above, one line per pair. Create
+the new seeds, `--add-pubkey` the new pair line, switch both `envelope_key` and
+`envelope_mldsa_key`, wait 5 minutes, then collapse with `--pubkey` (the
+`min-version 2` latch is kept). Changing either seed changes the pair line. A
+new `envelope_key` also changes the v1 key of every host still on v1, so rotate
+those hosts' v1 key in the same overlap.
+
+#### Command length on a sealed host
+
+The envelope travels as the SSH exec request and reaches the shim as the
+environment string `SSH_ORIGINAL_COMMAND=<envelope>`. Linux refuses `execve` when
+any single argument or environment string exceeds `MAX_ARG_STRLEN` (131,072
+bytes). sshd's exec of the account's shell would then fail before the shim
+runs. The signer therefore caps an envelope at **131,050 bytes** and refuses a
+longer one at the preflight with `command too long for a sealed-exec envelope`,
+rather than letting it fail at the host. Neither the SSH packet limit
+(256 KiB) nor the shim's own `/bin/sh -c` exec of the inner command is
+reached first.
+
+The longest command an envelope can carry (64-character host name, measured by
+`TestEnvelopeSizeLimit`):
+
+| Command made of | v1 | v2 |
+|---|---|---|
+| plain characters | 98,059 bytes | 94,818 bytes |
+| `<`, `>` or `&` | 16,343 bytes (escaped to 6 bytes each) | 94,818 bytes (v2 does not escape them) |
+| control characters | 16,343 bytes | 15,803 bytes |
+
+The broker accepts commands of at most 64 KiB (`MaxInputLen`). The hybrid
+signature costs about 3.2 KB of command length (4.3 KB of envelope), so an
+ordinary command of any length the broker accepts fits in both formats; a
+64 KiB command elevated with `sudo` makes a v2 envelope of about 92 KB.
+Only a command packed with characters that JSON escapes (control characters,
+and in v1 also `<`, `>`, `&`) reaches the envelope limit first, in both
+formats. If one does, put the payload in a file on the host and run that.
+
 ---
 
 ## 3. Hot reload
@@ -645,7 +761,7 @@ The signer re-reads `signer.json` without restarting, atomically replacing the
 **hosts policy**, the **Kubernetes clusters**, `command_policies` /
 `group_command_policies`, `callers`, `reload_callers`, `trusted_forwarders`,
 `sign_rate_limit_per_min`, `end_user_oidc`, `max_ttl_seconds`, `envelope_key`,
-and the CA key(s). If the new config is invalid (including a
+`envelope_mldsa_key`, and the CA key(s). If the new config is invalid (including a
 bad cluster rule, an unreadable `token_file`, or a `ca_cert` that is missing,
 empty, unparsable, or holds any non-`CERTIFICATE` PEM block), the previous
 state is preserved. `listen`, TLS, `audit_log` / `audit_key` / `audit_fail_mode`,

@@ -79,15 +79,28 @@
 # a change takes effect immediately, with no restart and no signal.
 # The full runbook is in docs/OPERATIONS.md § "Sealing a host".
 #
+# Envelope v2 (#867). A line "mldsa44-ed25519 <base64>" pins a v2 key PAIR
+# (Ed25519 + ML-DSA-44, as one token), which verifies the hybrid-signed v2
+# envelopes only; a bare base64 line verifies v1 envelopes only. A host keeps
+# accepting v1 while it pins a bare key — the state of every host installed
+# before v2, so upgrading the shim changes nothing by itself. --require-v2
+# drops the bare keys and writes "min-version 2", after which v1 is refused
+# even if a bare key is added back. --check reports which formats are accepted.
+#
 # Usage:
 #   ./install-shim.sh --accounts "deploy appuser" --pubkey KEYFILE
 #   ./install-shim.sh --accounts deploy --pubkey -        # key on stdin
-#   ./install-shim.sh --accounts deploy --add-pubkey NEW  # rotation overlap
+#   ./install-shim.sh --accounts deploy --add-pubkey NEW  # rotation overlap / add the v2 pair
+#   ./install-shim.sh --accounts deploy --require-v2      # end of the v2 migration
 #   ./install-shim.sh --check                             # verify, change nothing
 #
 #   --accounts "a b"   SSH login accounts sealed sessions use (required unless --check)
-#   --pubkey FILE|-    envelope public key: REPLACES the pinned set
-#   --add-pubkey FILE|-  append a key to the pinned set (idempotent; for rotation)
+#   --pubkey FILE|-    envelope public key(s) or pair(s): REPLACES the pinned set
+#                      (keeps an existing "min-version 2" unless --allow-v1)
+#   --add-pubkey FILE|-  append a key or pair to the pinned set (idempotent)
+#   --require-v2       refuse v1 envelopes: remove every bare (v1) key and write
+#                      "min-version 2" (needs a v2 pair pinned)
+#   --allow-v1         remove "min-version 2" (rollback; re-add a v1 key after)
 #   --src DIR          tree containing bin/infrabroker-shim (default: auto)
 #   --bindir DIR       default /usr/local/bin
 #   --no-path-symlink  skip the /usr/bin symlink (you guarantee sshd's PATH)
@@ -97,12 +110,18 @@
 #
 # The signer logs the value to pin at startup:
 #   sealed exec: N host(s) [...]; envelope public key (pin this on those hosts): <base64>
+#   sealed exec v2: ... envelope key pair (pin this line on hosts that take v2): mldsa44-ed25519 <base64>
 
 set -euo pipefail
 
 ACCOUNTS=""
 PUBKEY=""
 ADDPUBKEY=""
+REQUIREV2=0
+ALLOWV1=0
+# V1ACCEPTED is set by --check when the pinned file still accepts v1 envelopes
+# (#867): an advisory that does not fail the check, summarised on its own line.
+V1ACCEPTED=0
 BINDIR="/usr/local/bin"
 ETCDIR="/etc/infrabroker"
 NONCEDIR="/var/lib/infrabroker-shim/nonces"
@@ -120,6 +139,8 @@ while [[ $# -gt 0 ]]; do
         --accounts)         ACCOUNTS="$2";  shift 2 ;;
         --pubkey)           PUBKEY="$2";    shift 2 ;;
         --add-pubkey)       ADDPUBKEY="$2"; shift 2 ;;
+        --require-v2)       REQUIREV2=1;    shift ;;
+        --allow-v1)         ALLOWV1=1;      shift ;;
         --src)              SRC="$2";       shift 2 ;;
         --bindir)           BINDIR="$2";    shift 2 ;;
         --no-path-symlink)  SYMLINK=0;      shift ;;
@@ -136,42 +157,110 @@ if [[ -n "${PUBKEY}" && -n "${ADDPUBKEY}" ]]; then
     exit 2
 fi
 
-PUBFILE="${ETCDIR}/envelope.pub"
+if [[ ${REQUIREV2} -eq 1 && ${ALLOWV1} -eq 1 ]]; then
+    echo "--require-v2 and --allow-v1 are mutually exclusive" >&2
+    exit 2
+fi
 
-# valid_key reports whether its argument is one pinned envelope key: base64 of
-# exactly 32 bytes, the form sealed.ParsePublicKey accepts. Applying the shim's
-# own predicate at WRITE time — and again in --check — is what stops this script
-# from pinning something the shim will refuse on every command.
-valid_key() {
-    local k="$1" n
-    [[ "${k}" =~ ^[A-Za-z0-9+/]+=*$ ]] || return 1
-    n="$(printf '%s' "${k}" | base64 -d 2>/dev/null | wc -c | tr -d ' ')" || return 1
-    [[ "${n}" == "32" ]]
+PUBFILE="${ETCDIR}/envelope.pub"
+PAIRTAG="mldsa44-ed25519"
+# Decoded size of a pair: Ed25519 public key (32) + ML-DSA-44 public key (1312).
+PAIRBYTES=1344
+
+# trim strips a carriage return and surrounding whitespace, as the shim's parser
+# (strings.TrimSpace) does.
+trim() {
+    local l
+    l="$(printf '%s' "$1" | tr -d '\r')"
+    l="${l#"${l%%[![:space:]]*}"}"
+    l="${l%"${l##*[![:space:]]}"}"
+    printf '%s' "${l}"
 }
 
-# count_keys prints how many valid keys a pinned file holds, or fails if ANY
-# non-blank, non-comment line is not a key — mirroring ParsePublicKeys, which
-# rejects the whole file rather than skipping a bad line.
-count_keys() {
-    local f="$1" line n=0
+# b64_len prints the decoded length of a standard-base64 token, or fails.
+b64_len() {
+    [[ "$1" =~ ^[A-Za-z0-9+/]+=*$ ]] || return 1
+    printf '%s' "$1" | base64 -d 2>/dev/null | wc -c | tr -d ' '
+}
+
+# key_kind classifies one trimmed, non-blank, non-comment line of the pinned
+# file the way sealed.ParsePinned does, printing "v1" (base64 of a 32-byte
+# Ed25519 key), "pair" ("mldsa44-ed25519 <base64 of 1344 bytes>") or "min1" /
+# "min2" (the min-version directive), and fails on anything else. Applying the
+# shim's own predicate at WRITE time — and again in --check — is what stops this
+# script from pinning something the shim will refuse on every command.
+key_kind() {
+    local l="$1" n tag blob extra
+    if [[ "${l}" =~ ^[A-Za-z0-9+/]+=*$ ]]; then
+        n="$(b64_len "${l}")" || return 1
+        [[ "${n}" == "32" ]] || return 1
+        echo v1
+        return 0
+    fi
+    read -r tag blob extra <<< "${l}"
+    [[ -n "${blob}" && -z "${extra}" ]] || return 1
+    case "${tag}" in
+        "${PAIRTAG}")
+            n="$(b64_len "${blob}")" || return 1
+            [[ "${n}" == "${PAIRBYTES}" ]] || return 1
+            echo pair ;;
+        min-version)
+            [[ "${blob}" == 1 || "${blob}" == 2 ]] || return 1
+            echo "min${blob}" ;;
+        *) return 1 ;;
+    esac
+}
+
+# pinned_summary prints "<v1 keys> <v2 pairs> <min-version>" for a pinned file,
+# or fails if the shim would refuse it — mirroring sealed.ParsePinned, which
+# rejects the WHOLE file on one bad line, a repeated directive, a file with no
+# key, and "min-version 2" next to a v1 key.
+pinned_summary() {
+    local f="$1" line kind v1=0 pairs=0 min=0
     while IFS= read -r line || [[ -n "${line}" ]]; do
-        line="$(printf '%s' "${line}" | tr -d '\r')"
-        line="${line#"${line%%[![:space:]]*}"}"   # ltrim
-        line="${line%"${line##*[![:space:]]}"}"   # rtrim
+        line="$(trim "${line}")"
         [[ -z "${line}" || "${line}" == '#'* ]] && continue
-        valid_key "${line}" || return 1
-        n=$((n + 1))
+        kind="$(key_kind "${line}")" || return 1
+        case "${kind}" in
+            v1)   v1=$((v1 + 1)) ;;
+            pair) pairs=$((pairs + 1)) ;;
+            min*) [[ ${min} -eq 0 ]] || return 1
+                  min="${kind#min}" ;;
+        esac
     done < "${f}"
-    [[ ${n} -gt 0 ]] || return 1
-    printf '%s\n' "${n}"
+    [[ $((v1 + pairs)) -gt 0 ]] || return 1
+    if [[ ${min} -eq 2 && ${v1} -gt 0 ]]; then
+        return 1
+    fi
+    printf '%s %s %s\n' "${v1}" "${pairs}" "${min}"
+}
+
+# describe_pinned renders a pinned_summary line for humans.
+describe_pinned() {
+    local v1 pairs min
+    read -r v1 pairs min <<< "$1"
+    printf '%s v1 key(s), %s v2 pair(s)' "${v1}" "${pairs}"
+    [[ "${min}" -eq 0 ]] || printf ', min-version %s' "${min}"
+}
+
+# file_min_version prints 2 when the pinned file carries "min-version 2" (the
+# v1 latch), else 0 — read even from a file that does not otherwise parse, so a
+# broken file cannot be used to drop the latch by accident.
+file_min_version() {
+    if [[ -f "${PUBFILE}" ]] && grep -qE '^[[:space:]]*min-version[[:space:]]+2[[:space:]]*$' "${PUBFILE}"; then
+        echo 2
+    else
+        echo 0
+    fi
 }
 
 # read_key_arg emits the key material named by its argument: a path, or "-" for
 # stdin. Every line is VALIDATED here: a key rejected now is a clear error on the
 # operator's terminal, where a key rejected later is a host that refuses every
-# command with exit 126.
+# command with exit 126. Directives are not key material: they are set with
+# --require-v2 / --allow-v1.
 read_key_arg() {
-    local src="$1" data line out=""
+    local src="$1" data line kind out=""
     if [[ "${src}" == "-" ]]; then
         data="$(cat)"
     else
@@ -179,19 +268,26 @@ read_key_arg() {
         data="$(cat -- "${src}")"
     fi
     while IFS= read -r line; do
-        line="$(printf '%s' "${line}" | tr -d '\r')"
-        line="${line#"${line%%[![:space:]]*}"}"
-        line="${line%"${line##*[![:space:]]}"}"
+        line="$(trim "${line}")"
         [[ -z "${line}" || "${line}" == '#'* ]] && continue
-        valid_key "${line}" || {
-            echo "not an envelope public key (expect base64 of 32 bytes): ${line}" >&2
-            echo "the signer logs the value to pin; or derive it with: broker-ctl envelope pubkey --seed <file>" >&2
+        kind="$(key_kind "${line}")" || {
+            echo "not an envelope public key (expect base64 of 32 bytes, or \"${PAIRTAG} <base64 of ${PAIRBYTES} bytes>\"): ${line:0:80}" >&2
+            echo "the signer logs the value to pin; or derive it with: broker-ctl envelope pubkey --seed <file> [--mldsa-seed <file>]" >&2
             exit 1
         }
+        if [[ "${kind}" == min* ]]; then
+            echo "\"${line}\" is a directive, not a key: use --require-v2 / --allow-v1" >&2
+            exit 1
+        fi
         out+="${line}"$'\n'
     done <<< "${data}"
     [[ -n "${out}" ]] || { echo "no key material read from ${src}" >&2; exit 1; }
     printf '%s' "${out}"
+}
+
+# has_v1_key reports whether key material (one entry per line) holds a v1 key.
+has_v1_key() {
+    grep -qE '^[A-Za-z0-9+/]+=*$' <<< "$1"
 }
 
 # >>> account-hardening probes (read-only; used by --check) >>>
@@ -396,11 +492,31 @@ if [[ ${CHECK} -eq 1 ]]; then
     if [[ -f "${PUBFILE}" ]]; then
         # Apply the shim's own predicate, not a line count: a file the shim
         # rejects must never read as "ok" here.
-        if keys="$(count_keys "${PUBFILE}")"; then
-            echo "  ok    pinned key    ${PUBFILE} ($(stat -c '%a %U:%G' "${PUBFILE}" 2>/dev/null || echo '?'), ${keys} key(s))"
+        if summary="$(pinned_summary "${PUBFILE}")"; then
+            echo "  ok    pinned key    ${PUBFILE} ($(stat -c '%a %U:%G' "${PUBFILE}" 2>/dev/null || echo '?'), $(describe_pinned "${summary}"))"
+            read -r nv1 npairs nmin <<< "${summary}"
+            # Which envelope formats this host accepts (#867). Accepting v1 is the
+            # state of every host installed before v2, so it is an advisory, not a
+            # failure — but it is the state a downgrade needs, so say it plainly.
+            if [[ "${nmin}" -eq 2 ]]; then
+                echo "  ok    envelope fmt  v2 only (min-version 2): v1 envelopes are refused"
+            elif [[ "${nv1}" -eq 0 ]]; then
+                echo "  ok    envelope fmt  v2 only (no v1 key pinned); --require-v2 also refuses a v1 key added later"
+            else
+                echo "  WARN  envelope fmt  v1 envelopes are ACCEPTED (${nv1} v1 key(s) pinned). v1 is signed by"
+                echo "                      Ed25519 alone (not post-quantum), and while a host accepts v1 a forger"
+                echo "                      can always send v1, so v2 protects nothing here until v1 is refused."
+                echo "                      Pin the v2 pair, set envelope_version 2 for this host on the signer,"
+                echo "                      then run --require-v2 (docs/OPERATIONS.md § 2.2)."
+                echo "                      $([[ "${npairs}" -eq 0 ]] && echo 'No v2 pair is pinned yet.' || echo "${npairs} v2 pair(s) pinned.")"
+                echo "                      (advisory: does not fail --check)"
+                V1ACCEPTED=1
+            fi
         else
             echo "  FAIL  pinned key    ${PUBFILE} does not parse — the shim refuses EVERY command."
-            echo "                      Every non-blank, non-# line must be base64 of 32 bytes, and one"
+            echo "                      Every non-blank, non-# line must be a v1 key (base64 of 32 bytes),"
+            echo "                      a v2 pair (\"${PAIRTAG} <base64 of ${PAIRBYTES} bytes>\") or one"
+            echo "                      \"min-version 1|2\"; \"min-version 2\" next to a v1 key is refused, and one"
             echo "                      malformed line rejects the whole file (fail-closed by design)."
             rc=1
         fi
@@ -505,6 +621,9 @@ if [[ ${CHECK} -eq 1 ]]; then
         else
             echo "all checks passed"
         fi
+        if [[ ${V1ACCEPTED} -eq 1 ]]; then
+            echo "note: this host still ACCEPTS v1 (Ed25519-only) envelopes — see \"envelope fmt\" above"
+        fi
     fi
     exit ${rc}
 fi
@@ -588,53 +707,131 @@ echo "installed ${NONCEDIR} (1770 root:${SHIMGROUP})"
 if [[ ! -d "${ETCDIR}" ]]; then
     install -d -m 0755 -o root -g root "${ETCDIR}"
 fi
-if [[ -n "${PUBKEY}" ]]; then
-    # Build beside the target and rename: a reader never sees a partial file, and
-    # the mode is set before the content is visible under the real name. The
-    # scratch file is a mktemp in the same directory, removed by the EXIT trap:
-    # read_key_arg exits from inside on an invalid key, which used to leave an
-    # empty ${PUBFILE}.new behind.
+
+# Every change to the pinned file is built beside it and renamed into place: a
+# reader never sees a partial file, the mode is set before the content is
+# visible under the real name, and a result the shim would refuse is never
+# written. The scratch file is a mktemp in the same directory, removed by the
+# EXIT trap: read_key_arg exits from inside on an invalid key, which used to
+# leave an empty ${PUBFILE}.new behind.
+PUBTMP=""
+trap 'rm -f "${PUBTMP:-}"' EXIT
+write_pubfile() {
     PUBTMP="$(mktemp "${PUBFILE}.XXXXXX")"
-    trap 'rm -f "${PUBTMP}"' EXIT
-    read_key_arg "${PUBKEY}" > "${PUBTMP}"
+    printf '%s' "$1" > "${PUBTMP}"
+    if ! pinned_summary "${PUBTMP}" >/dev/null; then
+        echo "ERROR: refusing to write ${PUBFILE}: the result would not parse, and the shim" >&2
+        echo "       would refuse every command. Nothing was changed." >&2
+        exit 1
+    fi
     chown root:root "${PUBTMP}"
     chmod 0644 "${PUBTMP}"
     mv -f "${PUBTMP}" "${PUBFILE}"
-    echo "pinned $(count_keys "${PUBFILE}") key(s) in ${PUBFILE}"
+    PUBTMP=""
+}
+
+# V1 latch (#867): once a host carries "min-version 2", every write keeps it
+# unless --allow-v1 says otherwise, and a v1 key is refused rather than pinned
+# where it could never verify anything.
+LATCH=0
+if [[ ${REQUIREV2} -eq 1 ]] || [[ "$(file_min_version)" -eq 2 && ${ALLOWV1} -eq 0 ]]; then
+    LATCH=1
+fi
+refuse_v1_under_latch() {
+    if [[ ${LATCH} -eq 1 ]] && has_v1_key "$1"; then
+        echo "refusing to pin a v1 (Ed25519-only) key: this host refuses v1 envelopes" >&2
+        echo "(min-version 2), so it would never verify anything. Pass --allow-v1 to" >&2
+        echo "re-enable v1 (a rollback), or pin the v2 pair line instead." >&2
+        exit 1
+    fi
+}
+
+# require_v2 drops every v1 key and the old directive from the pinned file and
+# writes "min-version 2" — the last step of the v2 migration. Comments are kept.
+require_v2() {
+    local summary v1 pairs min line t out="min-version 2"$'\n' removed=0
+    summary="$(pinned_summary "${PUBFILE}")" || {
+        echo "ERROR: ${PUBFILE} does not parse; fix it or re-pin with --pubkey ... --require-v2" >&2
+        exit 1
+    }
+    read -r v1 pairs min <<< "${summary}"
+    if [[ ${pairs} -eq 0 ]]; then
+        echo "refusing --require-v2: no v2 pair is pinned, so this host would accept nothing." >&2
+        echo "Pin the pair first: --add-pubkey - <<< '${PAIRTAG} <base64>'" >&2
+        echo "(broker-ctl envelope pubkey --seed <file> --mldsa-seed <file> prints it)." >&2
+        exit 1
+    fi
+    while IFS= read -r line || [[ -n "${line}" ]]; do
+        t="$(trim "${line}")"
+        if [[ -n "${t}" && "${t}" != '#'* ]]; then
+            case "$(key_kind "${t}")" in
+                v1)   removed=$((removed + 1)); continue ;;
+                min*) continue ;;
+            esac
+        fi
+        out+="${line}"$'\n'
+    done < "${PUBFILE}"
+    write_pubfile "${out}"
+    echo "require v2: removed ${removed} v1 key(s); ${PUBFILE} now refuses v1 envelopes (min-version 2)"
+}
+
+# allow_v1 removes the min-version directive (a rollback of --require-v2).
+allow_v1() {
+    local line out=""
+    while IFS= read -r line || [[ -n "${line}" ]]; do
+        [[ "$(trim "${line}")" == min-version* ]] && continue
+        out+="${line}"$'\n'
+    done < "${PUBFILE}"
+    write_pubfile "${out}"
+    echo "allow v1: removed min-version from ${PUBFILE}; any v1 key pinned there verifies v1 envelopes again"
+}
+
+if [[ -n "${PUBKEY}" ]]; then
+    keys="$(read_key_arg "${PUBKEY}")" || exit 1
+    refuse_v1_under_latch "${keys}"
+    content=""
+    if [[ ${LATCH} -eq 1 ]]; then
+        content="min-version 2"$'\n'
+    fi
+    write_pubfile "${content}${keys}"
+    echo "pinned $(describe_pinned "$(pinned_summary "${PUBFILE}")") in ${PUBFILE}"
 elif [[ -n "${ADDPUBKEY}" ]]; then
-    newkeys="$(read_key_arg "${ADDPUBKEY}")"
-    touch "${PUBFILE}"
-    # A file pinned BY HAND before this script existed (echo -n, Ansible
-    # `copy: content:`) may have no trailing newline. Appending to it blind would
-    # fuse the outgoing and incoming keys onto one line, which ParsePublicKeys
-    # rejects — bricking the host mid-rotation. Terminate the last line first.
-    if [[ -s "${PUBFILE}" ]] && [[ "$(tail -c 1 "${PUBFILE}" | od -An -c | tr -d ' ')" != '\n' ]]; then
-        printf '\n' >> "${PUBFILE}"
-        echo "note: ${PUBFILE} lacked a trailing newline; added one before appending"
+    newkeys="$(read_key_arg "${ADDPUBKEY}")" || exit 1
+    refuse_v1_under_latch "${newkeys}"
+    if [[ ${ALLOWV1} -eq 1 && -f "${PUBFILE}" ]]; then
+        allow_v1
+    fi
+    content=""
+    if [[ -s "${PUBFILE}" ]]; then
+        content="$(cat -- "${PUBFILE}")"$'\n'
+        # A file pinned BY HAND before this script existed (echo -n, Ansible
+        # `copy: content:`) may have no trailing newline. $(…) strips it either
+        # way and the line above restores exactly one, so the outgoing and
+        # incoming keys can never fuse onto one line (which the shim rejects —
+        # bricking the host mid-rotation).
     fi
     added=0
     while IFS= read -r k; do
         [[ -n "${k}" ]] || continue
-        if grep -qxF -- "${k}" "${PUBFILE}"; then
-            echo "already pinned, skipping: ${k:0:16}…"
+        if [[ -f "${PUBFILE}" ]] && grep -qxF -- "${k}" "${PUBFILE}"; then
+            echo "already pinned, skipping: ${k:0:24}…"
         else
-            printf '%s\n' "${k}" >> "${PUBFILE}"
+            content+="${k}"$'\n'
             added=$((added + 1))
         fi
     done <<< "${newkeys}"
-    chown root:root "${PUBFILE}"
-    chmod 0644 "${PUBFILE}"
-    # Re-parse with the shim's predicate: never report success on a file it would
-    # refuse (e.g. a pre-existing line this script did not write).
-    if total="$(count_keys "${PUBFILE}")"; then
-        echo "appended ${added} key(s); ${PUBFILE} now pins ${total}"
-    else
-        echo "ERROR: ${PUBFILE} no longer parses — the shim will refuse every command." >&2
-        echo "       Every non-blank, non-# line must be base64 of 32 bytes. Inspect it," >&2
-        echo "       or re-pin the whole set with --pubkey." >&2
-        exit 1
+    # Re-parse with the shim's predicate before writing: never report success on
+    # a file it would refuse (e.g. a pre-existing line this script did not write).
+    write_pubfile "${content}"
+    echo "appended ${added} key(s); ${PUBFILE} now pins $(describe_pinned "$(pinned_summary "${PUBFILE}")")"
+    if [[ ${REQUIREV2} -eq 1 ]]; then
+        require_v2
     fi
 elif [[ ! -f "${PUBFILE}" ]]; then
+    if [[ ${REQUIREV2} -eq 1 || ${ALLOWV1} -eq 1 ]]; then
+        echo "no pinned file at ${PUBFILE} to apply --require-v2 / --allow-v1 to; pin a key first" >&2
+        exit 1
+    fi
     cat >&2 <<EOF
 
 WARNING: no envelope public key pinned at ${PUBFILE}.
@@ -650,6 +847,11 @@ else
     # owned by another account lets that account replace the key the shim trusts.
     chown root:root "${PUBFILE}"
     chmod 0644 "${PUBFILE}"
+    if [[ ${REQUIREV2} -eq 1 ]]; then
+        require_v2
+    elif [[ ${ALLOWV1} -eq 1 ]]; then
+        allow_v1
+    fi
 fi
 
 # 5. Verify what the operator cannot easily check by hand: that sshd's bare
@@ -724,7 +926,11 @@ flipping sealed_exec before the host is ready refuses every session command:
  4. Sealed hosts accept mode=exec sessions only (shell/pty are not
     envelope-verifiable), and turning sealed_exec on does NOT seal sessions that
     are already open — close them.
+ 5. Optional, post-quantum: envelope v2 (Ed25519 + ML-DSA-44). Pin the pair this
+    host's shim now understands, switch the host with "envelope_version": 2 on
+    the signer, then refuse v1 here with --require-v2 — in that order.
 
 Verify any time with:  ${BASH_SOURCE[0]} --check --accounts "${ACCOUNTS}"
-Full runbook, including envelope-key rotation: docs/OPERATIONS.md section 2.2.
+Full runbook, including envelope-key rotation and the v2 migration:
+docs/OPERATIONS.md section 2.2.
 EOF

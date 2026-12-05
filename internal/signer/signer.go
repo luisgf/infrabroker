@@ -12,6 +12,7 @@ package signer
 import (
 	"context"
 	"crypto/ed25519"
+	"crypto/mldsa"
 	"errors"
 	"fmt"
 	"regexp"
@@ -302,6 +303,14 @@ type HostPolicy struct {
 	// no local-mode (single-binary) counterpart.
 	SealedExec bool `json:"sealed_exec,omitempty"`
 
+	// EnvelopeVersion selects the sealed-exec envelope format the signer mints
+	// for this host (#867): 0 or 1 = v1 (Ed25519 only, the default), 2 = v2
+	// (hybrid Ed25519 + ML-DSA-44; needs envelope_mldsa_key on the signer).
+	// The default stays v1 because a shim that predates v2 refuses every v2
+	// envelope: upgrade the host's shim and pin the key pair FIRST, then set 2
+	// here (docs/OPERATIONS.md § 2.2). Only meaningful with sealed_exec.
+	EnvelopeVersion int `json:"envelope_version,omitempty"`
+
 	// CommandPolicy restricts which commands may run on this host (AI-action
 	// firewall). Empty/off = no command restriction. Session commands are
 	// preflighted against the current signer policy before each exec, so reloads
@@ -373,6 +382,9 @@ func CompileHostPolicies(hosts PolicyTable, library map[string]CommandPolicy, gr
 		if err := hp.CommandPolicy.Validate(); err != nil {
 			return nil, fmt.Errorf("host %q: %w", name, err)
 		}
+		if err := validateEnvelopeVersion(hp); err != nil {
+			return nil, fmt.Errorf("host %q: %w", name, err)
+		}
 		hp.Policies = composePolicies(hp, library, groupPolicies)
 		// A bastion certificate carries no force-command, so a host that is both a
 		// bastion and command-policy-restricted would let a caller bypass the
@@ -383,6 +395,20 @@ func CompileHostPolicies(hosts PolicyTable, library map[string]CommandPolicy, gr
 		out[name] = hp
 	}
 	return out, nil
+}
+
+// validateEnvelopeVersion rejects an envelope_version the signer cannot mint,
+// or one set on a host that is not sealed (where it would silently do nothing).
+func validateEnvelopeVersion(hp HostPolicy) error {
+	switch {
+	case hp.EnvelopeVersion == 0:
+		return nil
+	case hp.EnvelopeVersion != sealed.Version1 && hp.EnvelopeVersion != sealed.Version2:
+		return fmt.Errorf("envelope_version %d is not supported (1 or 2)", hp.EnvelopeVersion)
+	case !hp.SealedExec:
+		return fmt.Errorf("envelope_version is set but sealed_exec is not; it only applies to sealed hosts")
+	}
+	return nil
 }
 
 // composePolicies builds a host's effective PolicySet: the "_default" group's
@@ -1055,12 +1081,23 @@ type Local struct {
 	// envelope key configured, which makes every sealed_exec host fail closed at
 	// signing time (config load rejects that combination up front).
 	envelopeKey ed25519.PrivateKey
+	// envelopeMLDSAKey is the ML-DSA-44 half of a v2 (hybrid) envelope (#867).
+	// nil = v2 unavailable; config load rejects a host with envelope_version 2
+	// in that case.
+	envelopeMLDSAKey *mldsa.PrivateKey
 }
 
 // WithEnvelopeKey attaches the Ed25519 key that signs sealed-exec envelopes
 // (#144). Returns l for chaining at construction, like WithK8s.
 func (l *Local) WithEnvelopeKey(key ed25519.PrivateKey) *Local {
 	l.envelopeKey = key
+	return l
+}
+
+// WithEnvelopeMLDSAKey attaches the ML-DSA-44 key that, together with the
+// Ed25519 envelope key, signs v2 sealed-exec envelopes (#867).
+func (l *Local) WithEnvelopeMLDSAKey(key *mldsa.PrivateKey) *Local {
+	l.envelopeMLDSAKey = key
 	return l
 }
 
@@ -1150,6 +1187,12 @@ func (l *Local) sealedEnvelope(in Intent, d Decision) (string, error) {
 	if d.ElevationPrefix != "" {
 		cmd = BuildElevatedCommand(d.ElevationPrefix, in.Command)
 	}
+	if hp.EnvelopeVersion == sealed.Version2 {
+		if l.envelopeMLDSAKey == nil {
+			return "", fmt.Errorf("host %q has envelope_version 2 but the signer has no envelope_mldsa_key configured", in.Host)
+		}
+		return sealed.SignV2(l.envelopeKey, l.envelopeMLDSAKey, in.Host, cmd, sealed.DefaultTTL, time.Now())
+	}
 	return sealed.Sign(l.envelopeKey, in.Host, cmd, sealed.DefaultTTL, time.Now())
 }
 
@@ -1176,6 +1219,14 @@ func (l *Local) SignIntent(ctx context.Context, in Intent) (*Issued, error) {
 			return &Issued{Decision: dec}, nil
 		}
 		env, eerr := l.sealedEnvelope(in, d)
+		if errors.Is(eerr, sealed.ErrEnvelopeTooLarge) {
+			// A command too long to reach the shim is a property of the request,
+			// not a signer fault: answer it as a refusal the caller can act on,
+			// not as a 502 that hides the reason.
+			dec := decisionInfo(d, false)
+			dec.Reason = eerr.Error()
+			return &Issued{Decision: dec}, nil
+		}
 		if eerr != nil {
 			// Envelope minting needs the signer's envelope_key: a missing key or a
 			// sealing failure is a signer-side configuration/infrastructure error,
