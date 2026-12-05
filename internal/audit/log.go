@@ -800,7 +800,7 @@ func (l *Log) syncTo(count uint64) error {
 // appended since the last one, closes the underlying file and releases the
 // single-writer lock.
 func (l *Log) Close() error {
-	l.stopCheckpoints() // before mu: the ticker takes mu
+	l.stopCheckpoints() // before mu: the idle flusher takes mu
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	// Wait for any in-flight group-commit fsync so we do not close the file out

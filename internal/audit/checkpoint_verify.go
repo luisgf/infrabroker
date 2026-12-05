@@ -10,15 +10,29 @@ package audit
 //   - rewrite a record covered by a checkpoint: the line hash changes, so that
 //     checkpoint (and every later one) matches no record -> error;
 //   - drop checkpoints to hide such a rewrite: every checkpoint at or after the
-//     rewritten record must go, so more than `every` records follow the last one
-//     left -> error; with none left at all -> error ("no checkpoint");
-//   - rewrite only records after the last checkpoint: not detectable, by
-//     construction. The report states the last PQ-protected seq and how many
-//     records after it rest on Ed25519 alone (at most `every`, or one `period`
-//     of activity, on a healthy log).
-//   - truncate the log and its sidecar together back to a checkpoint, then
-//     append up to `every` forged records: not detectable locally, the
-//     tail-truncation residual of THREAT_MODEL gap #14.
+//     rewritten record must go, so the records after the newest one left form
+//     an uncovered tail. It is an error when the tail is longer than the
+//     `every` that checkpoint signs, or when the verification time is later
+//     than that checkpoint's signed time plus its signed `period` plus
+//     CheckpointGrace (#884: a healthy writer covers every record within the
+//     period); with no checkpoint left at all -> error ("no checkpoint");
+//   - rewrite only records after the newest checkpoint, or roll back to a
+//     checkpoint signed less than `period` + CheckpointGrace ago and rewrite
+//     the records after it: not detectable, by construction. Those records
+//     were all appended after that checkpoint was signed, so this window is the
+//     last `period` + grace of activity. The report states the last
+//     PQ-protected seq and how many records after it rest on Ed25519 alone.
+//   - truncate the log and its sidecar together back to a checkpoint and
+//     present no tail: not detectable locally, however old the checkpoint, the
+//     tail-truncation residual of THREAT_MODEL gap #14 (only an off-host copy
+//     shows it).
+// The time check trusts only the ML-DSA-signed checkpoint time and the
+// verifier's clock, never a record's own timestamp (a forger sets those). It
+// cannot tell removed checkpoints from a writer that stopped uncleanly and has
+// not restarted, or from checkpoint writes that keep failing: all three leave
+// an old uncovered tail, and all three are reported, because the tail rests on
+// Ed25519 alone either way. A copy of a live log taken earlier legitimately
+// ends in such a tail: CheckpointOptions.AcceptStaleTail accepts it on request.
 // A checkpoint dropped between two surviving ones hides nothing (the later one
 // still commits to everything before it) but is still reported, since the
 // writer never leaves more than `every` records between two checkpoints.
@@ -37,23 +51,59 @@ import (
 	"time"
 )
 
+// CheckpointGrace is added to a checkpoint's signed period before an uncovered
+// tail after it counts as overdue. It absorbs clock skew between the writer and
+// the verifier, a flusher timer firing late on a loaded host, and a checkpoint
+// in progress (an fsync of the log and of the sidecar on a slow disk, and a
+// retry after a failed write, at most checkpointRetry later). Every second of
+// it widens the window in which a forger of Ed25519 can roll the log back to a
+// checkpoint, so it is small next to the default period (15 minutes).
+const CheckpointGrace = 2 * time.Minute
+
+// CheckpointOptions tunes the checkpoint checks of VerifyFileCheckpoints and
+// VerifySegmentsCheckpoints. The zero value is the strict default.
+type CheckpointOptions struct {
+	// Now returns the verification time (nil: time.Now). An uncovered tail is
+	// overdue when Now is later than the newest checkpoint's signed time plus
+	// its signed period plus CheckpointGrace.
+	Now func() time.Time
+	// AcceptStaleTail accepts an overdue tail instead of failing: for a copy of
+	// a live log taken earlier, whose newest records were legitimately not yet
+	// checkpointed when it was copied. The report still marks it (StaleTail).
+	AcceptStaleTail bool
+}
+
+func (o CheckpointOptions) now() time.Time {
+	if o.Now != nil {
+		return o.Now()
+	}
+	return time.Now()
+}
+
 // CheckpointReport says how much of a verified chain the hybrid checkpoints
 // protect.
 type CheckpointReport struct {
-	Sidecars    int       // checkpoint sidecar files found next to the verified files
-	Checkpoints int       // valid checkpoints that cover a record of the chain
-	Protected   bool      // at least one record is covered
-	LastSeq     uint64    // seq of the newest covered record
-	LastFile    string    // the file holding that record
-	LastTime    time.Time // when the newest covering checkpoint was signed
-	Unprotected int       // records after the newest covered one: Ed25519 only
+	Sidecars    int           // checkpoint sidecar files found next to the verified files
+	Checkpoints int           // valid checkpoints that cover a record of the chain
+	Protected   bool          // at least one record is covered
+	LastSeq     uint64        // seq of the newest covered record
+	LastFile    string        // the file holding that record
+	LastTime    time.Time     // when the newest covering checkpoint was signed
+	Period      time.Duration // the period that checkpoint signs
+	Unprotected int           // records after the newest covered one: Ed25519 only
+	// Overdue is set when Unprotected > 0: the time after which a healthy
+	// writer has covered those records, LastTime + Period + CheckpointGrace.
+	Overdue time.Time
+	// StaleTail: the Unprotected records were still uncovered after Overdue.
+	// An error unless CheckpointOptions.AcceptStaleTail was set.
+	StaleTail bool
 }
 
 // VerifyFileCheckpoints verifies one log file exactly like Verify and, when pq
 // is non-nil, checks the hybrid checkpoints in its sidecar (path +
 // CheckpointSuffix) against it. pub is required with pq: the checkpoints carry
 // an Ed25519 signature too. With pq nil only rep.Sidecars is filled in.
-func VerifyFileCheckpoints(path string, pub ed25519.PublicKey, pq *mldsa.PublicKey, reportf func(string, ...any)) (total, errs int, rep CheckpointReport) {
+func VerifyFileCheckpoints(path string, pub ed25519.PublicKey, pq *mldsa.PublicKey, opts CheckpointOptions, reportf func(string, ...any)) (total, errs int, rep CheckpointReport) {
 	walk := func(observe func(string, uint64, string)) (int, int) {
 		f, err := os.Open(path)
 		if err != nil {
@@ -68,24 +118,24 @@ func VerifyFileCheckpoints(path string, pub ed25519.PublicKey, pq *mldsa.PublicK
 		t, _, e := verify(f, pub, reportf, nil, obs)
 		return t, e
 	}
-	return verifyWithCheckpoints([]string{path}, "", pub, pq, reportf, walk)
+	return verifyWithCheckpoints([]string{path}, "", pub, pq, opts, reportf, walk)
 }
 
 // VerifySegmentsCheckpoints is VerifySegments plus, when pq is non-nil, the
 // hybrid checkpoints of every segment's sidecar, matched across the whole
 // chain (a checkpoint may sit in any segment's sidecar; what binds it is the
 // record hash it signs).
-func VerifySegmentsCheckpoints(logPath string, pub ed25519.PublicKey, pq *mldsa.PublicKey, reportf func(string, ...any)) (total, errs int, rep CheckpointReport) {
+func VerifySegmentsCheckpoints(logPath string, pub ed25519.PublicKey, pq *mldsa.PublicKey, opts CheckpointOptions, reportf func(string, ...any)) (total, errs int, rep CheckpointReport) {
 	files, _ := discoverSegments(logPath) // a listing error is reported by verifySegments
 	walk := func(observe func(string, uint64, string)) (int, int) {
 		return verifySegments(logPath, pub, reportf, observe)
 	}
-	return verifyWithCheckpoints(files, logPath, pub, pq, reportf, walk)
+	return verifyWithCheckpoints(files, logPath, pub, pq, opts, reportf, walk)
 }
 
 // verifyWithCheckpoints runs walk with the checkpoint tracker. active is the
 // active log path when files are a rotated segment set, "" for one file.
-func verifyWithCheckpoints(files []string, active string, pub ed25519.PublicKey, pq *mldsa.PublicKey, reportf func(string, ...any),
+func verifyWithCheckpoints(files []string, active string, pub ed25519.PublicKey, pq *mldsa.PublicKey, opts CheckpointOptions, reportf func(string, ...any),
 	walk func(observe func(string, uint64, string)) (int, int)) (total, errs int, rep CheckpointReport) {
 	var sidecars []string
 	for _, f := range files {
@@ -103,7 +153,7 @@ func verifyWithCheckpoints(files []string, active string, pub ed25519.PublicKey,
 		reportf("checkpoints: verifying them needs the Ed25519 audit key too (both signatures are required)")
 		return total, errs + 1, CheckpointReport{Sidecars: len(sidecars)}
 	}
-	t := &cpTracker{byHead: map[string][]*loadedCheckpoint{}, reportf: reportf, active: active}
+	t := &cpTracker{byHead: map[string][]*loadedCheckpoint{}, reportf: reportf, active: active, opts: opts}
 	seen := map[string]int{} // sidecar -> lines read, for the late re-read
 	for _, sc := range sidecars {
 		cps, n, e := readCheckpoints(sc, 0, pub, pq, reportf)
@@ -192,6 +242,8 @@ func parseCheckpoint(b []byte, pub ed25519.PublicKey, pq *mldsa.PublicKey) (Chec
 		return c, fmt.Errorf("unsupported version %d (this verifier knows %d; use a newer broker-ctl)", c.Version, checkpointVersion)
 	case c.Every < 1:
 		return c, fmt.Errorf("every=%d, want >= 1", c.Every)
+	case c.PeriodMS < 1:
+		return c, fmt.Errorf("period_ms=%d, want >= 1 (a checkpoint must sign its period)", c.PeriodMS)
 	}
 	if h, err := hex.DecodeString(c.Head); err != nil || len(h) != 32 {
 		return c, fmt.Errorf("head %q is not a hex SHA-256", c.Head)
@@ -238,15 +290,17 @@ type cpTracker struct {
 	all      []*loadedCheckpoint // loaded before the walk (late ones excluded)
 	reportf  func(string, ...any)
 	errs     int
-	since    int  // records after the newest matched checkpoint (all, before the first)
-	interval int  // `every` promised by the newest matched checkpoint
-	matched  bool // a checkpoint has matched
+	since    int       // records after the newest matched checkpoint (all, before the first)
+	interval int       // `every` promised by the newest matched checkpoint
+	overdue  time.Time // signed time + period + grace of the newest matched checkpoint
+	matched  bool      // a checkpoint has matched
 	tail     []lineRef
 	overflow bool
 	rep      CheckpointReport
 
 	active string // active log path when walking a segment set, else ""
 	cur    string // file of the record observed last
+	opts   CheckpointOptions
 }
 
 func (t *cpTracker) add(cps []*loadedCheckpoint) {
@@ -277,9 +331,11 @@ func (t *cpTracker) observe(file string, seq uint64, hash string) {
 			continue
 		}
 		// Several checkpoints may cover one head (a shutdown and the next
-		// startup): the cadence after it is the larger promise.
+		// startup): the record cadence after it is the larger promise, and the
+		// time promise is the newest checkpoint's (its writer appended the
+		// records after it), the shorter on a tie.
 		every = max(every, c.Every)
-		if cover == nil || c.Time.After(cover.Time) {
+		if cover == nil || c.Time.After(cover.Time) || (c.Time.Equal(cover.Time) && c.PeriodMS < cover.PeriodMS) {
 			cover = c
 		}
 	}
@@ -295,11 +351,19 @@ func (t *cpTracker) observe(file string, seq uint64, hash string) {
 		t.fail("%s: %d records between the checkpoint at seq %d (%s) and the one at seq %d, more than the %d the writer allows: checkpoints were removed or failed to be written",
 			file, t.since, t.rep.LastSeq, t.rep.LastFile, seq, t.interval)
 	}
+	period := time.Duration(cover.PeriodMS) * time.Millisecond
 	t.since, t.interval, t.matched = 0, every, true
+	t.overdue = cover.Time.Add(period + CheckpointGrace)
 	t.tail, t.overflow = t.tail[:0], false
 	t.rep.Checkpoints++
 	t.rep.Protected = true
-	t.rep.LastSeq, t.rep.LastFile, t.rep.LastTime = seq, file, cover.Time
+	t.rep.LastSeq, t.rep.LastFile, t.rep.LastTime, t.rep.Period = seq, file, cover.Time, period
+}
+
+// stale reports whether records follow the newest matched checkpoint and a
+// healthy writer would have covered them by now.
+func (t *cpTracker) stale(now time.Time) bool {
+	return t.matched && t.since > 0 && now.After(t.overdue)
 }
 
 // segmentEnd checks that a rotated segment ends on a checkpoint: once the log
@@ -318,7 +382,8 @@ func (t *cpTracker) segmentEnd() {
 // verifyWithCheckpoints), checkpoints that matched no record, and the records
 // after the newest checkpoint.
 func (t *cpTracker) finish(total int, late func() []*loadedCheckpoint) {
-	short := !t.matched || t.since > t.interval
+	now := t.opts.now()
+	short := !t.matched || t.since > t.interval || t.stale(now)
 	if total > 0 && short && !t.overflow {
 		if cps := late(); len(cps) > 0 {
 			for _, c := range cps {
@@ -342,6 +407,10 @@ func (t *cpTracker) finish(total int, late func() []*loadedCheckpoint) {
 		}
 	}
 	t.rep.Unprotected = t.since
+	if t.matched && t.since > 0 {
+		t.rep.Overdue = t.overdue
+		t.rep.StaleTail = t.stale(now)
+	}
 	switch {
 	case total == 0:
 	case !t.matched:
@@ -350,4 +419,20 @@ func (t *cpTracker) finish(total int, late func() []*loadedCheckpoint) {
 		t.fail("%d records after the last checkpoint (seq %d, %s), more than the %d the writer allows: later checkpoints were removed or failed to be written",
 			t.since, t.rep.LastSeq, t.rep.LastFile, t.interval)
 	}
+	if t.rep.StaleTail && !t.opts.AcceptStaleTail {
+		t.failStaleTail(now)
+	}
+}
+
+// failStaleTail reports an overdue uncovered tail with every cause it can have,
+// so the benign ones (a crashed writer, failing checkpoint writes, an earlier
+// copy of a live log) are findable from the message alone.
+func (t *cpTracker) failStaleTail(now time.Time) {
+	t.fail("%d record(s) after the last checkpoint (seq %d, %s, signed %s) are still uncovered at %s, although that checkpoint "+
+		"promises the next one within %s (overdue after %s, with %s grace): a healthy writer would have checkpointed them by now. "+
+		"Either later checkpoints were removed (the records after seq %d may have been rewritten), or the writer stopped uncleanly "+
+		"(crashed or killed) and has not restarted (its startup checkpoint covers them), or its checkpoint writes are failing "+
+		"(audit_checkpoint_failures_total). For a copy of a live log taken earlier, accept the tail explicitly with --accept-stale-tail",
+		t.since, t.rep.LastSeq, t.rep.LastFile, t.rep.LastTime.UTC().Format(time.RFC3339), now.UTC().Format(time.RFC3339),
+		t.rep.Period, t.overdue.UTC().Format(time.RFC3339), CheckpointGrace, t.rep.LastSeq)
 }

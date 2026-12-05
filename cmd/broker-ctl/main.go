@@ -2347,14 +2347,19 @@ func cmdAuditShow(args []string) {
 	}
 }
 
+// auditVerifyNow is the verification time of `audit verify` (a variable so the
+// tests can check the overdue-tail rule without waiting for it).
+var auditVerifyNow = time.Now
+
 func cmdAuditVerify(args []string) {
 	fs := flag.NewFlagSet("audit verify", flag.ExitOnError)
 	logPath := fs.String("log", "", "path to audit log file (required)")
 	keyPath := fs.String("key", "", "path to audit seed file for Ed25519 signature verification (optional)")
 	pqKeyPath := fs.String("pq-key", "", "path to the service's audit_pq_key (ML-DSA-65 seed): also verify the hybrid checkpoints in <log>.checkpoints and report what is post-quantum protected; requires --key")
 	all := fs.Bool("all", false, "verify the whole chain across rotated segments (<log> plus <log>.<timestamp> files), checking cross-file linkage so a dropped/truncated segment is detected")
+	acceptStale := fs.Bool("accept-stale-tail", false, "with --pq-key: accept records after the newest checkpoint that a running writer would already have checkpointed, as in a copy of a live log taken earlier (an archive or a backup). Without it such a tail fails: on the live log it means removed checkpoints, or a writer that stopped uncleanly and has not restarted")
 	fs.Usage = func() {
-		fmt.Fprintln(os.Stderr, "Usage: broker-ctl audit verify --log <path> [--key seed-path [--pq-key pq-seed-path]] [--all]")
+		fmt.Fprintln(os.Stderr, "Usage: broker-ctl audit verify --log <path> [--key seed-path [--pq-key pq-seed-path [--accept-stale-tail]]] [--all]")
 		fs.PrintDefaults()
 	}
 	must(fs.Parse(args))
@@ -2364,6 +2369,9 @@ func cmdAuditVerify(args []string) {
 	}
 	if *pqKeyPath != "" && *keyPath == "" {
 		fatalf("--pq-key needs --key: a checkpoint is valid only if both its Ed25519 and its ML-DSA-65 signature verify")
+	}
+	if *acceptStale && *pqKeyPath == "" {
+		fatalf("--accept-stale-tail applies to the checkpoint checks: it needs --pq-key")
 	}
 	var pubKey ed25519.PublicKey
 	if *keyPath != "" {
@@ -2382,12 +2390,13 @@ func cmdAuditVerify(args []string) {
 		fmt.Fprintf(os.Stderr, "ERROR: "+format+"\n", args...)
 	}
 
+	opts := audit.CheckpointOptions{Now: auditVerifyNow, AcceptStaleTail: *acceptStale}
 	var total, errs int
 	var rep audit.CheckpointReport
 	if *all {
-		total, errs, rep = audit.VerifySegmentsCheckpoints(*logPath, pubKey, pqPub, reportf)
+		total, errs, rep = audit.VerifySegmentsCheckpoints(*logPath, pubKey, pqPub, opts, reportf)
 	} else {
-		total, errs, rep = audit.VerifyFileCheckpoints(*logPath, pubKey, pqPub, reportf)
+		total, errs, rep = audit.VerifyFileCheckpoints(*logPath, pubKey, pqPub, opts, reportf)
 	}
 
 	scope := "chain intact"
@@ -2401,7 +2410,7 @@ func cmdAuditVerify(args []string) {
 			fmt.Printf("OK: %d entries, %s (pass --key to also verify signatures)\n", total, scope)
 		}
 	}
-	printCheckpointReport(os.Stdout, rep, total, pqPub != nil)
+	printCheckpointReport(os.Stdout, rep, total, pqPub != nil, *acceptStale)
 	if errs > 0 {
 		fmt.Fprintf(os.Stderr, "FAIL: %d entries checked, %d error(s) found\n", total, errs)
 		os.Exit(1)
@@ -2410,9 +2419,10 @@ func cmdAuditVerify(args []string) {
 
 // printCheckpointReport states what the hybrid checkpoints protect (#866): the
 // newest record a valid Ed25519 + ML-DSA-65 checkpoint covers, and that every
-// record after it rests on Ed25519 alone. Without --pq-key it only notes that
-// checkpoints exist and were not checked.
-func printCheckpointReport(w io.Writer, rep audit.CheckpointReport, total int, verified bool) {
+// record after it rests on Ed25519 alone, and by when a running writer covers
+// those (#884). Without --pq-key it only notes that checkpoints exist and were
+// not checked.
+func printCheckpointReport(w io.Writer, rep audit.CheckpointReport, total int, verified, acceptStale bool) {
 	if !verified {
 		if rep.Sidecars > 0 {
 			fmt.Fprintf(w, "PQ: %d checkpoint file(s) present but not verified: pass --pq-key (with --key) to check them\n", rep.Sidecars)
@@ -2425,9 +2435,18 @@ func printCheckpointReport(w io.Writer, rep audit.CheckpointReport, total int, v
 	}
 	fmt.Fprintf(w, "PQ: %d valid hybrid checkpoint(s) (Ed25519 + ML-DSA-65); records up to seq %d of %s (checkpoint signed %s) are post-quantum protected\n",
 		rep.Checkpoints, rep.LastSeq, rep.LastFile, rep.LastTime.Format(time.RFC3339))
-	if rep.Unprotected > 0 {
-		fmt.Fprintf(w, "PQ: the %d record(s) after seq %d rest on Ed25519 alone until the next checkpoint\n", rep.Unprotected, rep.LastSeq)
-	} else {
+	switch {
+	case rep.Unprotected > 0 && rep.StaleTail && acceptStale:
+		fmt.Fprintf(w, "PQ: the %d record(s) after seq %d rest on Ed25519 alone; a running writer would have checkpointed them by %s: "+
+			"ACCEPTED on request (--accept-stale-tail), as a copy of a live log taken earlier. On the live log this tail is an error\n",
+			rep.Unprotected, rep.LastSeq, rep.Overdue.UTC().Format(time.RFC3339))
+	case rep.Unprotected > 0 && rep.StaleTail:
+		fmt.Fprintf(w, "PQ: the %d record(s) after seq %d rest on Ed25519 alone, and a checkpoint over them is overdue since %s (see the error above)\n",
+			rep.Unprotected, rep.LastSeq, rep.Overdue.UTC().Format(time.RFC3339))
+	case rep.Unprotected > 0:
+		fmt.Fprintf(w, "PQ: the %d record(s) after seq %d rest on Ed25519 alone until the next checkpoint (due by %s)\n",
+			rep.Unprotected, rep.LastSeq, rep.Overdue.UTC().Format(time.RFC3339))
+	default:
 		fmt.Fprintln(w, "PQ: no record after it: the whole verified chain is covered")
 	}
 }

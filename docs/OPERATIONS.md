@@ -1458,7 +1458,8 @@ system that must hold for years, and a future quantum computer that can forge
 Ed25519 could rewrite a suffix of the chain and re-sign it; the SHA-256 links do
 not stop that (THREAT_MODEL gap #15). `audit_pq_key` adds periodic **hybrid
 checkpoints**: a small record over the chain head (`seq`, the SHA-256 of that
-record's line, the time, and the cadence promise `every`) signed with **both**
+record's line, the time, and the cadence promises `every` and `period_ms`)
+signed with **both**
 the Ed25519 `audit_key` and an ML-DSA-65 key, valid only if both signatures
 verify. Because the chain is hash-linked, one checkpoint protects every record
 up to its head, so only checkpoints carry the 3.3 KB ML-DSA signature.
@@ -1486,26 +1487,56 @@ up to its head, so only checkpoints carry the 3.3 KB ML-DSA signature.
   the log (they ignore the sidecar). **Ship and retain the sidecars with the
   segments** (`audit.log*` already matches them) and prune them together.
 - **When.** At startup on a non-empty log (or after the first record on an
-  empty one), every `audit_checkpoint_entries` records (default 1000), every
-  `audit_checkpoint_seconds` while records keep arriving (default 900), before a
-  rotation, and on a clean shutdown. A failed checkpoint write never fails the
-  audited action (the record is already durable): it logs a warning, counts
-  `audit_checkpoint_failures_total`, and is retried on the next record.
+  empty one), every `audit_checkpoint_entries` records (default 1000), before a
+  rotation, on a clean shutdown, and on time: no record stays uncovered longer
+  than `audit_checkpoint_seconds` (default 900) after the previous checkpoint.
+  Records that arrive within that period are checkpointed when it ends, even if
+  the log then goes quiet, and the first record after a quiet period is
+  checkpointed as it is written. A log with nothing uncovered gets no
+  checkpoint. A failed checkpoint write never fails the audited action (the
+  record is already durable): it logs a warning, counts
+  `audit_checkpoint_failures_total`, and is retried on the next record and
+  every 10 seconds.
 - **Verifying.** `--pq-key` takes the ML-DSA seed and needs `--key` (both
   signatures are checked). The output states the newest record a valid
   checkpoint covers and how many records after it rest on Ed25519 alone. It
   **fails** when a checkpoint matches no record (a covered record was rewritten,
   or the log truncated below it), when more than `every` records pass between
   two checkpoints or after the last one, when a rotated segment does not end on
-  a checkpoint (`--all`), when a checkpoint has only one valid signature, and
-  when no checkpoint covers the log at all (a log older than `audit_pq_key`
-  must be verified without `--pq-key`).
-- **What it does not cover.** The records after the newest checkpoint (at most
-  `every` records, or `audit_checkpoint_seconds` of activity) rest on Ed25519
-  alone, and a consistent truncation of the log *and* its sidecar back to an
-  earlier checkpoint is not detectable locally, even followed by up to `every`
-  records forged by an attacker who can forge Ed25519 (gap #14: compare with
-  the off-host copy).
+  a checkpoint (`--all`), when a checkpoint has only one valid signature or
+  does not sign its period, when no checkpoint covers the log at all (a log
+  older than `audit_pq_key` must be verified without `--pq-key`), and when
+  records follow the newest checkpoint although its signed time plus its
+  signed period plus a **2-minute grace** (clock skew, a checkpoint in
+  progress) has passed. The verifier trusts only the ML-DSA-signed checkpoint
+  time and its own clock for that, never the records' timestamps.
+- **An overdue tail.** That last error reads *"a healthy writer would have
+  checkpointed them by now"*. It has three causes, and the message lists them.
+  **Checkpoints were removed** to hide rewritten records: treat the records
+  after the reported `seq` as suspect and compare them with the off-host copy.
+  **The service stopped uncleanly** (crash, `kill -9`, power loss) and has not
+  been started since: the records after the last checkpoint wait for the
+  startup checkpoint of its next run. Check the service (`systemctl status`),
+  then start it; it checkpoints the tail as it finds it, and verification
+  passes again. That tail rests on Ed25519 alone until then, so keep the
+  off-host copy of that period. **Checkpoint writes are failing** (a full disk,
+  permissions on the sidecar): see the warning in the service log and
+  `audit_checkpoint_failures_total`, fix the cause, and the next attempt
+  (within 10 seconds) covers the tail.
+- **A copy of a live log** taken earlier (an archive, a backup, a file pulled
+  for an investigation) legitimately ends in records that had no checkpoint
+  yet when it was copied. Verify it with `--accept-stale-tail`: the run then
+  passes and prints that the tail was **accepted on request**. Do not use the
+  flag on the live log: there the default, strict, is the check.
+- **What it does not cover.** The records appended in the last
+  `audit_checkpoint_seconds` + 2 minutes before verification rest on Ed25519
+  alone: an attacker who can forge Ed25519 can rewrite them, or remove the
+  checkpoints of that window and rewrite what follows the newest one left,
+  undetected. Anything older is covered by a checkpoint, or reported. A
+  consistent truncation of the log *and* its sidecar back to a checkpoint,
+  with no record after it, is not detectable locally however old that
+  checkpoint is (gap #14: compare with the off-host copy). `--accept-stale-tail`
+  gives up the time check for that run, leaving only the `every` bound.
 - **Key custody.** Treat `audit_pq_key` like `audit_key`: owner-only, backed
   up, archived with the log, and never rotated (it signs the history).
 

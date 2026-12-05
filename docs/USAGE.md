@@ -894,8 +894,16 @@ protected ([OPERATIONS.md](OPERATIONS.md#post-quantum-audit-checkpoints-audit_pq
 broker-ctl audit verify --log audit.log --all --key pki/audit.seed --pq-key pki/audit_pq.seed
 # OK: 1234 entries, chain intact across all rotated segments, all signatures valid
 # PQ: 3 valid hybrid checkpoint(s) (Ed25519 + ML-DSA-65); records up to seq 1200 of audit.log (checkpoint signed 2026-12-05T10:00:00Z) are post-quantum protected
-# PQ: the 34 record(s) after seq 1200 rest on Ed25519 alone until the next checkpoint
+# PQ: the 34 record(s) after seq 1200 rest on Ed25519 alone until the next checkpoint (due by 2026-12-05T10:17:00Z)
 ```
+
+A running service checkpoints every record within `audit_checkpoint_seconds`,
+so an uncovered tail older than that plus a 2-minute grace **fails**: it means
+removed checkpoints, or a service that stopped uncleanly and has not been
+restarted. To verify a copy of a live log taken earlier (an archive or a
+backup), whose newest records legitimately had no checkpoint yet when it was
+copied, add `--accept-stale-tail`; the output then says that the tail was
+accepted on request.
 
 If tampering is detected, `verify` exits with code 1 and prints the affected
 sequence number(s):

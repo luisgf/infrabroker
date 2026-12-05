@@ -708,9 +708,12 @@ newest rotated segment(s) together with the active file all verify clean.
 - **Post-quantum checkpoints do not close this.** With `audit_pq_key` (gap #15),
   truncating the log below a checkpoint is detected (the checkpoint then matches
   no record), but the checkpoint sidecar lives in the same directory: truncating
-  the log and the sidecar together back to an earlier checkpoint still verifies
-  clean, and a future forger of Ed25519 could then append up to `every` forged
-  records after that checkpoint.
+  the log and the sidecar together back to an earlier checkpoint, with no
+  record after it, still verifies clean, however old that checkpoint is. A
+  future forger of Ed25519 who also appends forged records after it is caught
+  once that checkpoint is older than its signed `audit_checkpoint_seconds` plus
+  a 2-minute grace (#884), so the forged tail can only follow a checkpoint from
+  that last window.
 - **Future work (not a commitment):** a head anchor stored outside the log
   directory.
 
@@ -778,29 +781,39 @@ hosts that opt into v2:
   each service writes hybrid checkpoints to `<log>.checkpoints`: the chain
   head (`seq` and the SHA-256 of that record's line) signed with both the
   Ed25519 audit key and an ML-DSA-65 key, valid only if both verify, at
-  startup, every `audit_checkpoint_entries` records (1000), every
-  `audit_checkpoint_seconds` of activity (900), on rotation and on shutdown.
+  startup, every `audit_checkpoint_entries` records (1000), on rotation, on
+  shutdown, and on time: no record stays uncovered longer than
+  `audit_checkpoint_seconds` (900) after the previous checkpoint, even if the
+  log then goes quiet.
   The hash chain makes one checkpoint commit to every earlier record, so only
   checkpoints carry the 3.3 KB ML-DSA signature. Against a forger of Ed25519
   who cannot forge ML-DSA, `broker-ctl audit verify --pq-key`:
 
     - **detects** a rewrite of any checkpointed record (its checkpoint then
       matches no record), and the removal of the checkpoints that would
-      reveal it: every checkpoint states the most records the writer lets
-      pass before the next (`every`, under both signatures), so stripping
-      them leaves a longer run than promised, a rotated segment that does not
-      end on a checkpoint (`--all`), or no checkpoint at all, and each of
-      these fails. The exception is truncation: a forger who cuts the log and
-      its sidecar back to an earlier checkpoint and then writes at most
-      `every` forged records after it is not detected locally (the gap #14
-      residual, plus a forged tail); only the off-host copy shows it;
-    - **does not protect** the records after the newest checkpoint (at most
-      `every` records or one `audit_checkpoint_seconds` of activity on a
-      healthy writer): they rest on Ed25519 alone, and the output says so,
-      with the last PQ-protected `seq`. A record is protected from the moment
-      a checkpoint covers it, not from when it is written: a forger who acts
-      inside that window, or rewrites a crash tail before the restart
-      checkpoints it, is not detected;
+      reveal it: every checkpoint states the most records and the longest time
+      the writer lets pass before the next (`every` and the period, under both
+      signatures), so stripping them leaves a longer run than promised, an
+      uncovered tail after a checkpoint older than its period plus a 2-minute
+      grace (judged by the verifier's clock against the ML-DSA-signed
+      checkpoint time, never by record timestamps), a rotated segment that
+      does not end on a checkpoint (`--all`), or no checkpoint at all, and
+      each of these fails. The exception is truncation: a forger who cuts the
+      log and its sidecar back to a checkpoint and presents no record after
+      it is not detected locally, however old the checkpoint (the gap #14
+      residual); only the off-host copy shows it;
+    - **does not protect** the records appended in the last
+      `audit_checkpoint_seconds` + 2 minutes before verification: they rest
+      on Ed25519 alone, and the output says so, with the last PQ-protected
+      `seq`. A forger can rewrite them, or remove the checkpoints of that
+      window and rewrite everything after the newest one left, undetected.
+      An uncovered tail older than that window fails instead, whatever its
+      cause: removed checkpoints, a writer that stopped uncleanly and has not
+      restarted (its next start checkpoints the tail as it finds it, so a
+      crash tail rewritten before the restart passes after it), or failing
+      checkpoint writes. A copy of a live log taken earlier legitimately ends
+      in such a tail; `audit verify --accept-stale-tail` accepts it on
+      request, says so, and leaves only the `every` bound for that run;
     - cannot tell a log that predates `audit_pq_key` from one whose
       checkpoints were all stripped, so with `--pq-key` a log without a valid
       checkpoint **fails**; verify such logs without it. Enabling the key on

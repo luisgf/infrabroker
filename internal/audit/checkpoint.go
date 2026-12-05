@@ -15,11 +15,15 @@ package audit
 // every existing verifier and every existing log keep working.
 //
 // They are emitted when the service starts on a non-empty log (or after the
-// first record of a run on an empty one), every `every` records, every `period`
-// when records were written since the last one, before a rotation, and on Close.
-// Each carries `every`, the most records the writer lets pass between two
-// checkpoints, under both signatures, so the verifier can tell a checkpoint
-// that was removed from one that was never due.
+// first record of a run on an empty one), every `every` records, before a
+// rotation, on Close, and on time: no record stays uncovered once `period` has
+// passed since the last checkpoint (#884). A record that arrives after a quiet
+// period is checkpointed at once, and the idle flusher checkpoints the records
+// that arrived within the period when it ends, even if no record follows.
+// Each checkpoint carries `every` and `period`, the most records and the
+// longest time the writer lets pass before the next one, under both
+// signatures, so the verifier can tell a checkpoint that was removed from one
+// that was never due, and an uncovered tail that is too old from a fresh one.
 
 import (
 	"bytes"
@@ -72,7 +76,11 @@ type Checkpoint struct {
 	Head    string    `json:"head"` // hex SHA-256 of that record's line: the chain head
 	Time    time.Time `json:"time"` // when the checkpoint was signed
 	Every   int       `json:"every"`
-	Reason  string    `json:"reason"` // startup | entries | interval | rotation | shutdown
+	// PeriodMS is the writer's time promise, in milliseconds: records after
+	// this checkpoint are covered within this long of Time. Required (>= 1):
+	// a checkpoint without it does not verify.
+	PeriodMS int64  `json:"period_ms"`
+	Reason   string `json:"reason"` // startup | entries | interval | rotation | shutdown
 
 	Ed25519 string `json:"ed25519_sig"` // base64, over signedBytes
 	MLDSA65 string `json:"mldsa65_sig"` // base64, over the same bytes
@@ -88,6 +96,7 @@ func (c Checkpoint) signedBytes() []byte {
 		c.Head,
 		c.Time.UTC().Format(time.RFC3339Nano),
 		strconv.Itoa(c.Every),
+		strconv.FormatInt(c.PeriodMS, 10),
 		c.Reason,
 	} {
 		var n [8]byte
@@ -105,17 +114,22 @@ func (c Checkpoint) signedBytes() []byte {
 var checkpointFailures = monitor.GetCounter("audit_checkpoint_failures_total",
 	"Hybrid audit checkpoints that could not be written (the records stay Ed25519-only until the next one succeeds).")
 
+// checkpointRetry bounds how long the idle flusher waits before retrying a
+// failed checkpoint (capped at the period).
+const checkpointRetry = 10 * time.Second
+
 // checkpointer is the checkpoint state of a Log; every field is guarded by the
-// Log's mu except stop/done, which only Close and the ticker use.
+// Log's mu except stop/done, which only Close and the flusher use.
 type checkpointer struct {
 	pq       *mldsa.PrivateKey
 	every    int
-	period   time.Duration
-	f        *os.File // open sidecar; nil until the first checkpoint of a file
-	since    int      // records appended since the last checkpoint
-	pending  bool     // the run's first checkpoint waits for its first record
-	lastHead string   // head covered by the last checkpoint written
-	failing  bool     // the last attempt failed (log once per streak)
+	period   time.Duration // a whole number of milliseconds (it is signed in ms)
+	f        *os.File      // open sidecar; nil until the first checkpoint of a file
+	since    int           // records appended since the last checkpoint
+	pending  bool          // the run's first checkpoint waits for its first record
+	lastHead string        // head covered by the last checkpoint written
+	lastTime time.Time     // when the last checkpoint was signed (zero: none yet this run)
+	failing  bool          // the last attempt failed (log once per streak)
 
 	stop     chan struct{}
 	stopOnce sync.Once
@@ -124,9 +138,11 @@ type checkpointer struct {
 
 // EnableCheckpoints turns on hybrid checkpoints for l, signed with the log's
 // Ed25519 key and pq. every and period set the cadence (<= 0 picks the
-// defaults). Call it right after Open. If the log already holds records it
-// writes the first checkpoint now, so an error (an unwritable sidecar) is
-// reported at startup rather than discovered by a later verify.
+// defaults; a period is kept to whole milliseconds, its signed unit). Call it
+// right after Open. If the log already holds records it writes the first
+// checkpoint now, so an error (an unwritable sidecar) is reported at startup
+// rather than discovered by a later verify. It starts the idle flusher, which
+// Close stops.
 func (l *Log) EnableCheckpoints(pq *mldsa.PrivateKey, every int, period time.Duration) error {
 	if pq == nil {
 		return errors.New("audit checkpoints: nil ML-DSA key")
@@ -140,6 +156,10 @@ func (l *Log) EnableCheckpoints(pq *mldsa.PrivateKey, every int, period time.Dur
 	if period <= 0 {
 		period = DefaultCheckpointPeriod
 	}
+	if period < time.Millisecond {
+		return fmt.Errorf("audit checkpoints: period %s is under the 1ms resolution it is signed with", period)
+	}
+	period = period.Truncate(time.Millisecond)
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.cp != nil {
@@ -159,8 +179,9 @@ func (l *Log) EnableCheckpoints(pq *mldsa.PrivateKey, every int, period time.Dur
 		// file's sidecar.
 		cp.pending = true
 	}
+	wait := l.flushIdleLocked(time.Now())
 	cp.done.Add(1)
-	go l.runCheckpointTicker(cp)
+	go l.runCheckpointFlusher(cp, wait)
 	return nil
 }
 
@@ -189,29 +210,67 @@ func (l *Log) ConfigureCheckpoints(name, keyPath string, every, periodSeconds in
 	return nil
 }
 
-// runCheckpointTicker writes a checkpoint every period while records keep
-// arriving, so a quiet log does not leave its newest records Ed25519-only for
-// long. Runs until Close closes cp.stop.
-func (l *Log) runCheckpointTicker(cp *checkpointer) {
+// runCheckpointFlusher is the idle flusher (#884): it wakes when the period
+// since the last checkpoint ends and checkpoints the records that arrived in
+// it, so a record followed by silence is not left uncovered past the promise
+// the checkpoints sign (the verifier fails a tail older than that). Records
+// that arrive after the period ended are checkpointed by afterAppendLocked,
+// so with nothing uncovered the flusher writes nothing. It runs until Close
+// closes cp.stop and waits for it (stopCheckpoints), so it never outlives the
+// Log.
+func (l *Log) runCheckpointFlusher(cp *checkpointer, wait time.Duration) {
 	defer cp.done.Done()
-	t := time.NewTicker(cp.period)
+	t := time.NewTimer(wait)
 	defer t.Stop()
 	for {
 		select {
 		case <-cp.stop:
 			return
 		case <-t.C:
-			l.mu.Lock()
-			if l.cp == cp && cp.since > 0 {
-				l.tryCheckpointLocked("interval")
-			}
-			l.mu.Unlock()
 		}
+		l.mu.Lock()
+		wait = cp.period
+		if l.cp == cp {
+			wait = l.flushIdleLocked(time.Now())
+		}
+		l.mu.Unlock()
+		t.Reset(wait)
 	}
 }
 
-// stopCheckpoints stops the ticker and waits for it. Called by Close WITHOUT mu
-// held (the ticker takes mu).
+// flushIdleLocked writes the checkpoint a quiet log owes at now, if any, and
+// returns how long the flusher should sleep. It never sleeps past the end of
+// the current period while that period is still open: a record appended
+// before it ends is then covered when it ends. Must be called under l.mu.
+func (l *Log) flushIdleLocked(now time.Time) time.Duration {
+	cp := l.cp
+	if wait := cp.lastTime.Add(cp.period).Sub(now); wait > 0 {
+		return wait
+	}
+	if !l.uncoveredLocked() {
+		// The period is over and nothing waits: the next record is checkpointed
+		// as it is appended (afterAppendLocked), so there is no deadline to keep.
+		return cp.period
+	}
+	reason := "interval"
+	if cp.pending {
+		reason = "startup"
+	}
+	l.tryCheckpointLocked(reason)
+	if cp.failing {
+		return min(cp.period, checkpointRetry)
+	}
+	return cp.period
+}
+
+// uncoveredLocked reports whether the active file holds a record no
+// checkpoint of this run covers yet. Must be called under l.mu.
+func (l *Log) uncoveredLocked() bool {
+	return l.seq > 0 && l.prevHash != l.cp.lastHead
+}
+
+// stopCheckpoints stops the idle flusher and waits for it to return. Called by
+// Close WITHOUT mu held (the flusher takes mu).
 func (l *Log) stopCheckpoints() {
 	l.mu.Lock()
 	cp := l.cp
@@ -236,13 +295,18 @@ func (l *Log) afterAppendLocked() {
 		l.tryCheckpointLocked("startup")
 	case cp.since >= cp.every:
 		l.tryCheckpointLocked("entries")
+	case !time.Now().Before(cp.lastTime.Add(cp.period)):
+		// The first record after a quiet period: the promise signed in the last
+		// checkpoint has already run out, so cover the record now.
+		l.tryCheckpointLocked("interval")
 	}
 }
 
 // tryCheckpointLocked writes a checkpoint and turns a failure into a warning
 // and a metric: the records it would have covered are already durable, so the
 // audited action is not undone; they stay Ed25519-only and since keeps
-// growing, so the next append retries. Must be called under l.mu.
+// growing, so the next append or the idle flusher retries. Must be called
+// under l.mu.
 func (l *Log) tryCheckpointLocked(reason string) {
 	if err := l.checkpointLocked(reason); err != nil {
 		checkpointFailures.Inc()
@@ -285,7 +349,7 @@ func (l *Log) checkpointLocked(reason string) error {
 	c := Checkpoint{
 		Type: checkpointType, Version: checkpointVersion,
 		Seq: l.seq, Head: l.prevHash, Time: time.Now().UTC(),
-		Every: cp.every, Reason: reason,
+		Every: cp.every, PeriodMS: cp.period.Milliseconds(), Reason: reason,
 	}
 	edSig, pqSig, err := signHybrid(l.signKey, cp.pq, c.signedBytes())
 	if err != nil {
@@ -300,7 +364,7 @@ func (l *Log) checkpointLocked(reason string) error {
 	if err := cp.write(l.path+CheckpointSuffix, append(line, '\n')); err != nil {
 		return err
 	}
-	cp.since, cp.pending, cp.lastHead = 0, false, c.Head
+	cp.since, cp.pending, cp.lastHead, cp.lastTime = 0, false, c.Head, c.Time
 	return nil
 }
 
