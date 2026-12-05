@@ -3,6 +3,21 @@
 ## [Unreleased]
 
 ### Added
+- **TLS servers report classical key exchanges per caller, and can require the
+  post-quantum hybrids (#878)** — the signer, control plane, `serve-http` and
+  `serve-mcp-http` accept classical TLS key exchanges on purpose, but nothing
+  said which callers still used one. Each server now logs a warning the first
+  time a caller identity (client certificate CN, or the OIDC subject on
+  `serve-mcp-http`) negotiates a classical key exchange, once per identity per
+  process and for at most 1024 identities (then a single overflow notice), so
+  an unauthenticated flood cannot grow the memory or the log. Callers on a
+  hybrid are never logged. It is a log line, not an audit record. A new
+  top-level `require_pq_tls` setting (off by default; in `signer.json`, the
+  control plane config and the broker's `config.json`, where it covers both
+  HTTP frontends) restricts the server to the ML-KEM hybrids, so a client
+  without one fails the handshake; the server refuses to start with it under
+  `GODEBUG=tlsmlkem=0`. It is deliberately not named `require_pq_kex`, which is
+  already the per-host SSH setting. Default behaviour is unchanged.
 - **Post-quantum SSH key exchange: audited per hop, and enforceable per host
   (#864)** — the broker already offered the hybrid `mlkem768x25519-sha256`
   first, but against an sshd without it (anything older than OpenSSH 9.9) it

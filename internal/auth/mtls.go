@@ -30,6 +30,41 @@ var pqKeyExchanges = []tls.CurveID{tls.X25519MLKEM768, tls.SecP256r1MLKEM768, tl
 // CurvePreferences on a server, or GODEBUG=tlsmlkem=0, would silently drop the
 // hybrid for every client that is not ours; tests pin the default (#865).
 // Both server configs log a warning when the process runs with tlsmlkem=0.
+//
+// RequirePQKex is the opt-in for deployments where every client is known to
+// support a hybrid: it sets the server's CurvePreferences to pqKeyExchanges.
+// KexReporter (kex.go) makes the callers that still negotiate a classical
+// exchange visible, so an operator can tell when that is safe (#878).
+
+// ServerOption customises a server TLS config.
+type ServerOption func(*tls.Config) error
+
+// RequirePQKex makes the server accept only the post-quantum hybrids: a client
+// that offers none fails the handshake. With require false it is a no-op, so
+// callers can pass the config value straight through. Like ClientTLSConfig it
+// refuses GODEBUG=tlsmlkem=0, which leaves nothing to offer, with an error
+// naming the setting (require_pq_tls in the server configs).
+func RequirePQKex(require bool) ServerOption {
+	return func(c *tls.Config) error {
+		if !require {
+			return nil
+		}
+		if tlsMLKEMDisabled() {
+			return fmt.Errorf("require_pq_tls is set but GODEBUG sets tlsmlkem=0, which disables the post-quantum key exchange it requires; remove tlsmlkem=0 from the environment or unset require_pq_tls (#878)")
+		}
+		c.CurvePreferences = slices.Clone(pqKeyExchanges)
+		return nil
+	}
+}
+
+func applyServerOptions(c *tls.Config, opts []ServerOption) (*tls.Config, error) {
+	for _, o := range opts {
+		if err := o(c); err != nil {
+			return nil, err
+		}
+	}
+	return c, nil
+}
 
 // warnTLSMLKEMOff is the server-side warning for GODEBUG=tlsmlkem=0. The
 // server still starts: third-party clients keep working classically, and our
@@ -42,7 +77,7 @@ func warnTLSMLKEMOff() {
 
 // ServerTLSConfig returns a *tls.Config that requires mTLS with clients signed
 // by clientCAFile, presenting the (serverCertFile, serverKeyFile) pair.
-func ServerTLSConfig(serverCertFile, serverKeyFile, clientCAFile string) (*tls.Config, error) {
+func ServerTLSConfig(serverCertFile, serverKeyFile, clientCAFile string, opts ...ServerOption) (*tls.Config, error) {
 	cert, err := tls.LoadX509KeyPair(serverCertFile, serverKeyFile)
 	if err != nil {
 		return nil, fmt.Errorf("loading server cert: %w", err)
@@ -56,28 +91,28 @@ func ServerTLSConfig(serverCertFile, serverKeyFile, clientCAFile string) (*tls.C
 		return nil, fmt.Errorf("invalid client CA: %s", clientCAFile)
 	}
 	warnTLSMLKEMOff()
-	return &tls.Config{
+	return applyServerOptions(&tls.Config{
 		Certificates: []tls.Certificate{cert},
 		ClientAuth:   tls.RequireAndVerifyClientCert,
 		ClientCAs:    pool,
 		MinVersion:   tls.VersionTLS13,
-	}, nil
+	}, opts)
 }
 
 // ServerTLSConfigNoClientAuth returns a *tls.Config for an HTTPS server that
 // presents (serverCertFile, serverKeyFile) but does NOT require a client
 // certificate. Used by the HTTP+OAuth MCP frontend: caller authentication is
 // provided by the bearer token (OIDC), not mTLS.
-func ServerTLSConfigNoClientAuth(serverCertFile, serverKeyFile string) (*tls.Config, error) {
+func ServerTLSConfigNoClientAuth(serverCertFile, serverKeyFile string, opts ...ServerOption) (*tls.Config, error) {
 	cert, err := tls.LoadX509KeyPair(serverCertFile, serverKeyFile)
 	if err != nil {
 		return nil, fmt.Errorf("loading server cert: %w", err)
 	}
 	warnTLSMLKEMOff()
-	return &tls.Config{
+	return applyServerOptions(&tls.Config{
 		Certificates: []tls.Certificate{cert},
 		MinVersion:   tls.VersionTLS13,
-	}, nil
+	}, opts)
 }
 
 // ClientTLSConfig builds the TLS config for an mTLS client: presents

@@ -110,6 +110,9 @@
   "server_cert": "pki/broker.crt",
   "server_key": "pki/broker.key",
   "client_ca": "pki/agents_ca.crt",
+  // Accept only the post-quantum hybrid TLS key exchange on serve-http and
+  // serve-mcp-http (off by default; see docs/OPERATIONS.md).
+  // "require_pq_tls": true,
 
   // Used only by the remote MCP frontend `infrabroker serve-mcp-http`. Validates the OIDC
   // bearer token locally against the issuer's JWKS (auto-discovery). resource_url

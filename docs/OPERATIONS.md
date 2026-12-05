@@ -212,6 +212,35 @@ any route change.
 > (`ssh-mldsa44-ed25519@openssh.com`) in sshd. The broker cannot parse that
 > key type, so pinning it breaks every connection to the host.
 
+#### TLS servers: who still connects classically (`require_pq_tls`)
+
+The signer, the control plane, `serve-http` and `serve-mcp-http` accept
+classical TLS key exchanges on purpose, so third-party clients on an older TLS
+stack (`curl` on OpenSSL < 3.5, agents on older runtimes) keep working. Our own
+clients always negotiate a hybrid. To see who does not, each server logs one
+line the first time a caller identity (the client certificate CN, or the OIDC
+subject on `serve-mcp-http`) connects with a classical key exchange, once per
+identity per process (at most 1024 identities, then a single overflow notice):
+
+```
+warning: signer: caller "agent-7" negotiated the classical TLS key exchange X25519, not a post-quantum hybrid; ...
+```
+
+A caller that negotiates a hybrid is never logged, and neither is a request
+after the first. The memory is per process, so a restart reports each caller
+again. Search the service log for `negotiated the classical TLS key exchange`
+(it is a log line, not an audit record, so it is not in the hash-chained audit
+log; `ssh_kex` above is the audit field for the SSH hops).
+
+When no caller shows up over a period that covers all your clients, set
+`"require_pq_tls": true` at the top level of `signer.json`, the control plane
+config or the broker's `config.json` (the broker setting covers `serve-http`
+and `serve-mcp-http`; it is a different setting from the per-host
+`require_pq_kex` above, which governs SSH). The server then offers only the
+ML-KEM hybrids and a client without one fails the handshake. It is off by
+default, per server, and the server refuses to start with
+`GODEBUG=tlsmlkem=0`, which would leave it nothing to offer.
+
 > **TLS:** the internal TLS links need no configuration: they are
 > post-quantum (`X25519MLKEM768`) or fail. Do not set `GODEBUG=tlsmlkem=0` in
 > a unit file, container image or environment: on a server it drops the

@@ -67,6 +67,14 @@ type Config struct {
 	ServerKey  string `json:"server_key"`
 	ClientCA   string `json:"client_ca"`
 
+	// RequirePQTLS makes the HTTP frontends (serve-http, serve-mcp-http) accept
+	// only the post-quantum hybrid TLS key exchange (X25519MLKEM768 and the
+	// other ML-KEM hybrids): a client without one fails the handshake. Off by
+	// default, which keeps accepting classical clients and logs once per caller
+	// that negotiates a classical one. Refuses to start with
+	// GODEBUG=tlsmlkem=0 (#878).
+	RequirePQTLS bool `json:"require_pq_tls,omitempty"`
+
 	// CAKey — LOCAL mode ONLY (in-process signing). When the Signer block is
 	// present, this field is ignored and the broker holds no CA key.
 	// ca_keys: per-group CA key overrides. "_default" overrides ca_key when

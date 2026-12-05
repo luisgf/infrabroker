@@ -55,6 +55,14 @@ type Config struct {
 	ServerKey  string `json:"server_key"`
 	ClientCA   string `json:"client_ca"`
 
+	// RequirePQTLS makes the control plane accept only the post-quantum hybrid
+	// TLS key exchange (X25519MLKEM768 and the other ML-KEM hybrids): a client
+	// without one fails the handshake. Off by default, which keeps accepting
+	// classical clients (our own always negotiate the hybrid) and logs once per
+	// caller that negotiates a classical one. Refuses to start with
+	// GODEBUG=tlsmlkem=0 (#878).
+	RequirePQTLS bool `json:"require_pq_tls,omitempty"`
+
 	// SignCallers: client cert CNs authorised to use the signing path
 	// (/v1/sign, /v1/hosts, /v1/sign/result) — i.e. the brokers. This separates
 	// the broker role from the approver role (approval.callers) when both are
@@ -278,7 +286,7 @@ func main() {
 		forwarders:      cnSet(cfg.TrustedForwarders),
 	}
 
-	tlsCfg, err := auth.ServerTLSConfig(cfg.ServerCert, cfg.ServerKey, cfg.ClientCA)
+	tlsCfg, err := auth.ServerTLSConfig(cfg.ServerCert, cfg.ServerKey, cfg.ClientCA, auth.RequirePQKex(cfg.RequirePQTLS))
 	if err != nil {
 		log.Fatalf("tls: %v", err)
 	}
@@ -312,7 +320,7 @@ func main() {
 
 	httpSrv := &http.Server{
 		Addr:         cfg.Listen,
-		Handler:      mux,
+		Handler:      auth.NewKexReporter("control-plane").Middleware(auth.CallerCNIdentity, mux),
 		TLSConfig:    tlsCfg,
 		ReadTimeout:  10 * time.Second,
 		WriteTimeout: 30 * time.Second,

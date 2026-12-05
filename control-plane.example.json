@@ -15,6 +15,9 @@
   "server_cert": "pki/control-plane.crt",
   "server_key": "pki/control-plane.key",
   "client_ca": "pki/mtls_ca.crt",
+  // Accept only the post-quantum hybrid TLS key exchange (off by default; see
+  // docs/OPERATIONS.md). Uncomment once the log shows no classical callers.
+  // "require_pq_tls": true,
 
   // Broker CNs authorised to use the signing path (/v1/sign, /v1/hosts,
   // /v1/sign/result). Non-empty = exact allowlist. Empty/absent = any

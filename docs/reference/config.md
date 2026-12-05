@@ -14,6 +14,7 @@ Every configuration field, extracted from the Go structs (field · JSON key · t
 | `server_cert` | `string` | TLS / mTLS for the HTTP frontend (not used by the MCP, which runs over stdio). |
 | `server_key` | `string` |  |
 | `client_ca` | `string` |  |
+| `require_pq_tls` | `bool` | RequirePQTLS makes the HTTP frontends (serve-http, serve-mcp-http) accept only the post-quantum hybrid TLS key exchange (X25519MLKEM768 and the other ML-KEM hybrids): a client without one fails the handshake. Off by default, which keeps accepting classical clients and logs once per caller that negotiates a classical one. Refuses to start with GODEBUG=tlsmlkem=0 (#878). |
 | `ca_key` | `string` | CAKey — LOCAL mode ONLY (in-process signing). When the Signer block is present, this field is ignored and the broker holds no CA key. ca_keys: per-group CA key overrides. "_default" overrides ca_key when present. See ca.CAKeyConfig for the three supported backends: "pem" (local key file), "akv" (Azure Key Vault) and "agent" (ssh-agent — YubiKey PIV / SoftHSM / TPM). Local mode only; ignored when Signer is set. |
 | `ca_keys` | `map[string]ca.CAKeyConfig` |  |
 | `signer` | `*SignerClientConfig` | Signer, when present, externalises signing to a remote service (HTTP+mTLS). The broker no longer holds the CA key or the policy. |
@@ -113,6 +114,7 @@ Every configuration field, extracted from the Go structs (field · JSON key · t
 | `server_cert` | `string` | mTLS: presents server_cert and requires clients signed by client_ca. |
 | `server_key` | `string` |  |
 | `client_ca` | `string` | CA that signs authorised brokers |
+| `require_pq_tls` | `bool` | RequirePQTLS makes the signer accept only the post-quantum hybrid TLS key exchange (X25519MLKEM768 and the other ML-KEM hybrids): a client without one fails the handshake. Off by default, which keeps accepting classical clients (our own always negotiate the hybrid) and logs once per caller that negotiates a classical one. Refuses to start with GODEBUG=tlsmlkem=0 (#878). |
 | `ca_key` | `string` | CA key custody. ca_key: legacy path to a PEM CA key (backward compatible). ca_keys: per-group CA key overrides. The reserved key "_default" overrides ca_key when present. See CAKeyConfig for the three supported backends: "pem" (local key file — lab/dev, the signer logs a warning), "akv" (Azure Key Vault — the key never leaves the vault; RSA/EC only) and "agent" (ssh-agent — a YubiKey PIV slot / SoftHSM / TPM; the signer holds no key bytes and supports Ed25519). |
 | `ca_keys` | `map[string]ca.CAKeyConfig` |  |
 | `audit_log` | `string` | Issuance audit log (independent of the broker). |
@@ -160,6 +162,7 @@ Every configuration field, extracted from the Go structs (field · JSON key · t
 | `server_cert` | `string` | mTLS toward the broker: presents server_cert and requires clients signed by client_ca. |
 | `server_key` | `string` |  |
 | `client_ca` | `string` |  |
+| `require_pq_tls` | `bool` | RequirePQTLS makes the control plane accept only the post-quantum hybrid TLS key exchange (X25519MLKEM768 and the other ML-KEM hybrids): a client without one fails the handshake. Off by default, which keeps accepting classical clients (our own always negotiate the hybrid) and logs once per caller that negotiates a classical one. Refuses to start with GODEBUG=tlsmlkem=0 (#878). |
 | `sign_callers` | `[]string` | SignCallers: client cert CNs authorised to use the signing path (/v1/sign, /v1/hosts, /v1/sign/result) — i.e. the brokers. This separates the broker role from the approver role (approval.callers) when both are signed by the same client_ca. If non-empty, only these CNs may request signing. If empty/absent, any authenticated broker may — EXCEPT a CN that is in approval.callers, which is an approver, not a broker, and is denied the sign path (role separation, secure by default). |
 | `signer` | `(object)` | Signer: mTLS client toward the signing service. |
 | `signer.url` | `string` |  |

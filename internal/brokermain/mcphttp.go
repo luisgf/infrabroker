@@ -68,7 +68,7 @@ func RunMCPHTTP(args []string) {
 		log.Fatalf("%v", err)
 	}
 
-	tlsCfg, err := mtls.ServerTLSConfigNoClientAuth(cfg.ServerCert, cfg.ServerKey)
+	tlsCfg, err := mtls.ServerTLSConfigNoClientAuth(cfg.ServerCert, cfg.ServerKey, mtls.RequirePQKex(cfg.RequirePQTLS))
 	if err != nil {
 		log.Fatalf("tls: %v", err)
 	}
@@ -103,7 +103,7 @@ func newMux(ctx context.Context, eng *broker.Engine, cfg *broker.Config) (*http.
 	protected := auth.RequireBearerToken(verifier.Verify, &auth.RequireBearerTokenOptions{
 		ResourceMetadataURL: resourceMetadataURL,
 		Scopes:              cfg.OAuth.RequiredScopes,
-	})(capBody(mcpHandler, maxMCPBody))
+	})(mtls.NewKexReporter("mcp-broker-http").Middleware(tokenSubject, capBody(mcpHandler, maxMCPBody)))
 
 	prm := auth.ProtectedResourceMetadataHandler(&oauthex.ProtectedResourceMetadata{
 		Resource:               cfg.ResourceURL,
@@ -117,6 +117,17 @@ func newMux(ctx context.Context, eng *broker.Engine, cfg *broker.Config) (*http.
 	mux.Handle(prmPath, prm)
 	mux.Handle("/", protected)
 	return mux, nil
+}
+
+// tokenSubject is the kex-reporting identity of an MCP HTTP request: the
+// subject of the bearer token RequireBearerToken validated for THIS request. It
+// runs inside that middleware, so an unauthenticated caller never reaches it
+// and cannot mint identities.
+func tokenSubject(r *http.Request) string {
+	if ti := auth.TokenInfoFromContext(r.Context()); ti != nil {
+		return ti.UserID
+	}
+	return ""
 }
 
 // capBody wraps h so the request body is bounded to max bytes before h reads

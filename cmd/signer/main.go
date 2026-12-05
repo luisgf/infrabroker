@@ -51,6 +51,14 @@ type Config struct {
 	ServerKey  string `json:"server_key"`
 	ClientCA   string `json:"client_ca"` // CA that signs authorised brokers
 
+	// RequirePQTLS makes the signer accept only the post-quantum hybrid TLS key
+	// exchange (X25519MLKEM768 and the other ML-KEM hybrids): a client without
+	// one fails the handshake. Off by default, which keeps accepting classical
+	// clients (our own always negotiate the hybrid) and logs once per caller
+	// that negotiates a classical one. Refuses to start with GODEBUG=tlsmlkem=0
+	// (#878).
+	RequirePQTLS bool `json:"require_pq_tls,omitempty"`
+
 	// CA key custody.
 	// ca_key: legacy path to a PEM CA key (backward compatible).
 	// ca_keys: per-group CA key overrides.  The reserved key "_default"
@@ -317,7 +325,7 @@ func main() {
 		log.Fatalf("%v", err)
 	}
 
-	tlsCfg, err := auth.ServerTLSConfig(cfg.ServerCert, cfg.ServerKey, cfg.ClientCA)
+	tlsCfg, err := auth.ServerTLSConfig(cfg.ServerCert, cfg.ServerKey, cfg.ClientCA, auth.RequirePQKex(cfg.RequirePQTLS))
 	if err != nil {
 		log.Fatalf("tls: %v", err)
 	}
@@ -410,7 +418,7 @@ func main() {
 	// A1: timeouts to prevent connection exhaustion (slowloris and hung connections).
 	httpSrv := &http.Server{
 		Addr:         cfg.Listen,
-		Handler:      mux,
+		Handler:      auth.NewKexReporter("signer").Middleware(auth.CallerCNIdentity, mux),
 		TLSConfig:    tlsCfg,
 		ReadTimeout:  10 * time.Second,
 		WriteTimeout: 30 * time.Second,
