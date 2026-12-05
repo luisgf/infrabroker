@@ -824,6 +824,10 @@ func (s *server) handleClusters(w http.ResponseWriter, r *http.Request) {
 		out[name] = signer.WireClusterInfo{
 			APIServer: c.APIServer, CACertPEM: c.CACertPEM,
 			Groups: c.Groups, ExtraResources: c.ExtraResources,
+			// Dropping require_pq_kex here would silently let the broker fall
+			// back to a classical key exchange with the API server behind the
+			// control plane (#877).
+			RequirePQKex: c.RequirePQKex,
 		}
 	}
 	writeJSON(w, http.StatusOK, out)

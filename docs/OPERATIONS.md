@@ -356,6 +356,46 @@ to `prod` does not grant the all-namespaces list — pin `namespaces: ["-"]` for
 that explicitly. The extension of a `require_approval` rule only gates; it
 never permits a list that no allow rule covers.
 
+**Post-quantum key exchange (`require_pq_kex`).** The calls to the API server
+carry a bound token (the broker's action calls) or the standing minter token
+(the signer's TokenRequest calls), plus the request and response bodies, so
+they are exposed to traffic recorded today and decrypted later, like the SSH
+link ([§ Post-quantum key exchange](#post-quantum-key-exchange-require_pq_kex)).
+By default both clients keep Go's TLS defaults: they negotiate the hybrid
+`X25519MLKEM768` with an API server built with Go ≥ 1.24 (Kubernetes ≥ 1.33),
+and fall back to a classical key exchange against an older one, or against a
+load balancer or proxy that terminates TLS without the hybrid or only speaks
+TLS 1.2.
+
+The negotiated key exchange is recorded in `tls_kex`: on the broker's k8s
+`executed` record (and an `error` record once the call reached the API server)
+and on the signer's k8s `issued` record (the mint). A TLS 1.2 connection shows
+its version, e.g. `X25519 (TLS 1.2)`. To find the clusters still on a classical
+exchange:
+
+```bash
+broker-ctl audit show --log audit.log --outcome executed --json \
+  | jq -r 'select(.target_type == "k8s" and .tls_kex != null and .tls_kex != "X25519MLKEM768") | .host' \
+  | sort -u
+```
+
+To refuse the fallback, set `"require_pq_kex": true` on the cluster in
+`signer.json` (clusters exist only in remote mode). The broker and the signer
+then offer only the ML-KEM hybrids (`X25519MLKEM768`, `SecP256r1MLKEM768`,
+`SecP384r1MLKEM1024`) over TLS 1.3, and a call to an API server or proxy
+without them fails at the handshake, before the token is sent, with an error
+naming `require_pq_kex`. On the broker the action fails and its `error` record
+keeps the TLS error; on the signer the mint fails with an `error` record and
+the broker sees `token minting failed`. With `GODEBUG=tlsmlkem=0` in the
+environment of either process, every call to such a cluster fails with an
+error naming both settings.
+
+> **Version skew:** as for hosts, the control plane and the broker must be at
+> least as new as the signer. An older control plane drops `require_pq_kex`
+> from `/v1/clusters`, and an older broker ignores it, so only the signer's
+> mint would enforce it. Check `tls_kex` on the broker's records after
+> enabling it.
+
 ### 2.2 Sealing a host (host-enforced session exec)
 
 One-shot commands are already **host-enforced**: the command is baked into the

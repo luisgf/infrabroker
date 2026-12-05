@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/luisgf/infrabroker/internal/audit"
+	"github.com/luisgf/infrabroker/internal/k8s"
 	"github.com/luisgf/infrabroker/internal/signer"
 )
 
@@ -431,8 +432,8 @@ func TestHandleSignK8sNoBindingIs502ErrorNotDenied(t *testing.T) {
 // fakeK8sMinter satisfies signer.TokenMinter with a fixed token.
 type fakeK8sMinter struct{}
 
-func (fakeK8sMinter) MintToken(_ context.Context, _, _, sa string, ttl time.Duration) (string, time.Time, error) {
-	return "tok-" + sa, time.Now().Add(ttl), nil
+func (fakeK8sMinter) MintToken(_ context.Context, _, _, sa string, ttl time.Duration) (k8s.MintedToken, error) {
+	return k8s.MintedToken{Token: "tok-" + sa, Expiry: time.Now().Add(ttl), TLSKex: "X25519MLKEM768"}, nil
 }
 
 // realK8sServer builds a server over a REAL signer.Local with one compiled

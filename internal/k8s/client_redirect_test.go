@@ -66,7 +66,7 @@ func TestMinterDoesNotFollowRedirects(t *testing.T) {
 	m := NewMinter(map[string]MinterTarget{
 		"c": {Target: Target{APIServer: f.srv.URL, CAPEM: f.caPEM}, TokenFile: tokFile},
 	})
-	_, _, err := m.MintToken(context.Background(), "c", "a", "b", time.Minute)
+	_, err := m.MintToken(context.Background(), "c", "a", "b", time.Minute)
 	checkRedirectErr(t, err, plainURL)
 	if n := hits.Load(); n != 0 {
 		t.Fatalf("redirect target contacted %d time(s); standing minter token leaked", n)

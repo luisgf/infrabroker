@@ -152,6 +152,10 @@ type Issued struct {
 	// two is set on a successful issuance). K8sTokenExpiry is its expiry.
 	K8sToken       string
 	K8sTokenExpiry time.Time
+	// K8sMintTLSKex is the TLS key exchange of the signer's TokenRequest call
+	// to the API server, for the signer's own "issued" record (tls_kex, #877).
+	// Signer-side only: it never travels on the wire.
+	K8sMintTLSKex string
 	// K8sAction is the NORMALIZED action the policy decided on for a Kubernetes
 	// intent — group filled in from the cluster's resource table, namespace
 	// dropped for cluster-scoped resources — i.e. the structured form of the

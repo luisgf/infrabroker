@@ -119,7 +119,7 @@ func TestControlPlaneForwardsClusters(t *testing.T) {
 		gotOBO = r.Header.Get(signer.HeaderOnBehalfOf)
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]signer.WireClusterInfo{
-			"lab-k8s": {APIServer: "https://10.0.0.5:6443", CACertPEM: "pem", Groups: []string{"platform"}},
+			"lab-k8s": {APIServer: "https://10.0.0.5:6443", CACertPEM: "pem", Groups: []string{"platform"}, RequirePQKex: true},
 		})
 	}))
 	defer sig.Close()
@@ -135,6 +135,15 @@ func TestControlPlaneForwardsClusters(t *testing.T) {
 	}
 	if !strings.Contains(w.Body.String(), "lab-k8s") {
 		t.Errorf("cluster list must be forwarded: %s", w.Body.String())
+	}
+	var got map[string]signer.WireClusterInfo
+	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	// Dropping it would let the broker silently fall back to a classical key
+	// exchange with the API server behind the control plane (#877).
+	if !got["lab-k8s"].RequirePQKex {
+		t.Errorf("require_pq_kex must be forwarded verbatim: %s", w.Body.String())
 	}
 }
 

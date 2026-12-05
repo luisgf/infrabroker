@@ -34,6 +34,11 @@ const FieldManager = "infrabroker"
 type Target struct {
 	APIServer string // e.g. https://10.0.0.5:6443
 	CAPEM     []byte // PEM bundle of the cluster CA
+	// RequirePQKex restricts the TLS handshake to TLS 1.3 with the
+	// post-quantum hybrid key exchanges (auth.PQKeyExchanges), so a call to an
+	// API server (or a TLS proxy in front of it) without them fails instead of
+	// falling back to a classical key exchange (#877).
+	RequirePQKex bool
 }
 
 // httpClientFor builds an http.Client pinned to the target's CA. No system
@@ -43,6 +48,12 @@ type Target struct {
 // nobody closes would otherwise park a TLS socket and its readLoop/writeLoop
 // goroutines until the server's idle timeout — per call, unbounded behind a
 // load balancer with long keep-alives (#596).
+//
+// Without RequirePQKex the TLS config keeps Go's defaults (TLS 1.2 minimum, the
+// default key exchanges, which prefer X25519MLKEM768), so a cluster on TLS 1.2
+// or without the hybrid keeps working and the negotiated exchange is only
+// recorded (Client.TLSKex). With it, pqTransport restricts the handshake to
+// the post-quantum hybrids over TLS 1.3 (#877).
 func httpClientFor(t Target, timeout time.Duration) (*http.Client, error) {
 	pool := x509.NewCertPool()
 	if !pool.AppendCertsFromPEM(t.CAPEM) {
@@ -50,6 +61,15 @@ func httpClientFor(t Target, timeout time.Duration) (*http.Client, error) {
 	}
 	if timeout <= 0 {
 		timeout = 30 * time.Second
+	}
+	tr := &http.Transport{
+		TLSClientConfig:   &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12},
+		DisableKeepAlives: true,
+	}
+	if t.RequirePQKex {
+		if err := pqTransport(tr, pool); err != nil {
+			return nil, err
+		}
 	}
 	return &http.Client{
 		Timeout: timeout,
@@ -59,10 +79,7 @@ func httpClientFor(t Target, timeout time.Duration) (*http.Client, error) {
 		// http:// URL on the same host. A 3xx is returned as-is and surfaces as a
 		// StatusError (#801; same idiom as the webhook notifier, #453).
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-		Transport: &http.Transport{
-			TLSClientConfig:   &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12},
-			DisableKeepAlives: true,
-		},
+		Transport:     tr,
 	}, nil
 }
 
@@ -73,7 +90,16 @@ type Client struct {
 	target Target
 	token  string
 	http   *http.Client
+	// tlsKex is the key exchange of the last call that reached the API server
+	// (keep-alives are off, so every call has its own handshake), for the
+	// audit record's tls_kex (#877).
+	tlsKex string
 }
+
+// TLSKex returns the TLS key exchange negotiated by the last call that reached
+// the API server, in the form of the audit field tls_kex, or "" if no call got
+// that far.
+func (c *Client) TLSKex() string { return c.tlsKex }
 
 // NewClient builds a client for one operation. token is the ephemeral bound
 // ServiceAccount token minted by the signer.
@@ -132,9 +158,17 @@ func (c *Client) do(ctx context.Context, method, path string, query url.Values, 
 		// embeds the request URL / dial address — the API-server host and port —
 		// which the broker must never surface to the model. Report only the
 		// method+path and a coarse, address-free cause (#204).
+		//
+		// A PQKexError is the exception: its text is address-free by
+		// construction, and it is what tells the operator why the call failed.
+		var pe *PQKexError
+		if errors.As(err, &pe) {
+			return "", 0, fmt.Errorf("k8s: %s %s: %w", method, path, pe)
+		}
 		return "", 0, fmt.Errorf("k8s: %s %s: %s", method, path, transportErrorCause(err))
 	}
 	defer resp.Body.Close()
+	c.tlsKex = tlsKex(resp.TLS)
 	// Read one past the cap so a truncated body is distinguishable from a full
 	// response of exactly maxBytes. Returning a silent partial 2xx would look
 	// complete to the model (truncated lists/secrets/logs) — fail closed like
@@ -326,20 +360,29 @@ func NewMinter(targets map[string]MinterTarget) *Minter {
 	return &Minter{targets: targets, timeout: 15 * time.Second}
 }
 
+// MintedToken is a bound ServiceAccount token from MintToken.
+type MintedToken struct {
+	Token  string
+	Expiry time.Time
+	// TLSKex is the TLS key exchange the TokenRequest call negotiated with the
+	// API server, for the signer's issuance record (tls_kex, #877).
+	TLSKex string
+}
+
 // MintToken requests a bound token for namespace/sa on cluster with the given
-// TTL, returning the token and its expiry.
-func (m *Minter) MintToken(ctx context.Context, cluster, namespace, sa string, ttl time.Duration) (string, time.Time, error) {
+// TTL, returning the token, its expiry and the key exchange of the call.
+func (m *Minter) MintToken(ctx context.Context, cluster, namespace, sa string, ttl time.Duration) (MintedToken, error) {
 	t, ok := m.targets[cluster]
 	if !ok {
-		return "", time.Time{}, fmt.Errorf("k8s: unknown cluster %q", cluster)
+		return MintedToken{}, fmt.Errorf("k8s: unknown cluster %q", cluster)
 	}
 	minterTok, err := os.ReadFile(t.TokenFile)
 	if err != nil {
-		return "", time.Time{}, fmt.Errorf("k8s: reading minter token: %w", err)
+		return MintedToken{}, fmt.Errorf("k8s: reading minter token: %w", err)
 	}
 	c, err := NewClient(t.Target, strings.TrimSpace(string(minterTok)), m.timeout)
 	if err != nil {
-		return "", time.Time{}, err
+		return MintedToken{}, err
 	}
 
 	body, err := json.Marshal(map[string]any{
@@ -348,18 +391,20 @@ func (m *Minter) MintToken(ctx context.Context, cluster, namespace, sa string, t
 		"spec":       map[string]any{"expirationSeconds": int(ttl / time.Second)},
 	})
 	if err != nil {
-		return "", time.Time{}, err
+		return MintedToken{}, err
 	}
 	path := "/api/v1/namespaces/" + url.PathEscape(namespace) + "/serviceaccounts/" + url.PathEscape(sa) + "/token"
 	out, _, err := c.do(ctx, http.MethodPost, path, nil, "application/json", body, apiMaxBytes)
 	if err != nil {
 		// The minter's error is operator-side detail (the signer maps it to a
-		// generic 502 for the wire, #455), so keep the unredacted API message.
+		// generic 502 for the wire, #455), so keep the unredacted API message
+		// and the TLS error under a refused require_pq_kex handshake.
 		var se *StatusError
-		if errors.As(err, &se) {
-			return "", time.Time{}, fmt.Errorf("minting token for %s/%s on %q: %s", namespace, sa, cluster, se.Detail())
+		var pe *PQKexError
+		if errors.As(err, &se) || errors.As(err, &pe) {
+			return MintedToken{}, fmt.Errorf("minting token for %s/%s on %q: %s", namespace, sa, cluster, AuditDetail(err))
 		}
-		return "", time.Time{}, fmt.Errorf("minting token for %s/%s on %q: %w", namespace, sa, cluster, err)
+		return MintedToken{}, fmt.Errorf("minting token for %s/%s on %q: %w", namespace, sa, cluster, err)
 	}
 	var tr struct {
 		Status struct {
@@ -368,7 +413,7 @@ func (m *Minter) MintToken(ctx context.Context, cluster, namespace, sa string, t
 		} `json:"status"`
 	}
 	if err := json.Unmarshal([]byte(out), &tr); err != nil || tr.Status.Token == "" {
-		return "", time.Time{}, fmt.Errorf("k8s: invalid TokenRequest response for %q", cluster)
+		return MintedToken{}, fmt.Errorf("k8s: invalid TokenRequest response for %q", cluster)
 	}
-	return tr.Status.Token, tr.Status.ExpirationTimestamp, nil
+	return MintedToken{Token: tr.Status.Token, Expiry: tr.Status.ExpirationTimestamp, TLSKex: c.TLSKex()}, nil
 }

@@ -18,6 +18,22 @@
   without one fails the handshake; the server refuses to start with it under
   `GODEBUG=tlsmlkem=0`. It is deliberately not named `require_pq_kex`, which is
   already the per-host SSH setting. Default behaviour is unchanged.
+- **Post-quantum TLS to Kubernetes: audited per call, and enforceable per
+  cluster (#877)** — the broker and the signer called the API server with Go's
+  TLS defaults, so against an API server built with Go < 1.24 (Kubernetes <
+  1.33), or a load balancer that terminates TLS without the hybrid or only
+  speaks TLS 1.2, the bound token, the minter token and the request and
+  response bodies travelled over a classical key exchange without saying so.
+  The broker's k8s `executed` records and the signer's k8s `issued` records
+  now carry `tls_kex`, the key exchange of the call (e.g. `X25519MLKEM768`, or
+  `X25519 (TLS 1.2)`), so operators can find the clusters still exposed to
+  record-now-decrypt-later. A new per-cluster `require_pq_kex` in
+  `signer.json` (off by default) makes both offer only the ML-KEM hybrids over
+  TLS 1.3 and fail the call at the handshake, before any token is sent, with
+  an error naming the setting; under `GODEBUG=tlsmlkem=0` such a cluster fails
+  every call. Without it nothing changes: clusters on TLS 1.2 keep working. It
+  is sent to the broker in `/v1/clusters` and forwarded by the control plane,
+  so both must be at least as new as the signer for the broker to enforce it.
 - **Post-quantum SSH key exchange: audited per hop, and enforceable per host
   (#864)** — the broker already offered the hybrid `mlkem768x25519-sha256`
   first, but against an sshd without it (anything older than OpenSSH 9.9) it

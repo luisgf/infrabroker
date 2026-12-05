@@ -88,6 +88,13 @@ type ClusterPolicy struct {
 	// Connectivity — exposed to the broker via /v1/clusters.
 	APIServer string `json:"api_server"` // https://host:port
 	CACert    string `json:"ca_cert"`    // path to the cluster CA bundle (PEM)
+	// RequirePQKex makes the broker (each action) and the signer (each token
+	// mint) offer only the post-quantum hybrid key exchanges over TLS 1.3 when
+	// they call this cluster's API server, failing the call instead of falling
+	// back to a classical key exchange or TLS 1.2. Needs an API server built
+	// with Go >= 1.24 (Kubernetes >= 1.33); a TLS proxy in front of it must
+	// support the hybrids too. Off by default (#877).
+	RequirePQKex bool `json:"require_pq_kex,omitempty"`
 
 	// TokenFile is the signer's minter credential for this cluster: a
 	// ServiceAccount token whose entire RBAC is `create` on
@@ -166,7 +173,7 @@ func ClusterSetForCaller(callerCN string, clusters ClusterTable, callers CallerT
 // *k8s.Minter; declared here so the signer core does not depend on the
 // concrete client.
 type TokenMinter interface {
-	MintToken(ctx context.Context, cluster, namespace, serviceAccount string, ttl time.Duration) (string, time.Time, error)
+	MintToken(ctx context.Context, cluster, namespace, serviceAccount string, ttl time.Duration) (k8s.MintedToken, error)
 }
 
 // CompileClusterPolicies validates every cluster and compiles its rules into
@@ -728,7 +735,7 @@ func (l *Local) signK8s(ctx context.Context, in Intent) (*Issued, error) {
 	if d.RequireApproval && !in.Approved {
 		return &Issued{Decision: decisionInfo(d, true), K8sAction: d.K8sAction}, nil
 	}
-	token, expiry, err := l.minter.MintToken(ctx, in.Host, binding.Namespace, binding.ServiceAccount, ttl)
+	minted, err := l.minter.MintToken(ctx, in.Host, binding.Namespace, binding.ServiceAccount, ttl)
 	if err != nil {
 		// Infrastructure failure, not a policy decision: the minter's message
 		// names the SA binding and the TokenRequest path (sa_bindings is kept
@@ -738,8 +745,9 @@ func (l *Local) signK8s(ctx context.Context, in Intent) (*Issued, error) {
 	di := decisionInfo(d, true)
 	di.TTLSeconds = int(ttl / time.Second)
 	return &Issued{
-		K8sToken:       token,
-		K8sTokenExpiry: expiry,
+		K8sToken:       minted.Token,
+		K8sTokenExpiry: minted.Expiry,
+		K8sMintTLSKex:  minted.TLSKex,
 		Serial:         newK8sSerial(),
 		Decision:       di,
 		K8sAction:      d.K8sAction,

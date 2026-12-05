@@ -710,18 +710,26 @@ exchange:
   → signer / control plane): our clients offer only the ML-KEM hybrids, so the
   link is post-quantum or the handshake fails (see
   [Broker → signer](#broker--signer-and-via-control-plane)).
-- **TLS servers and the Kubernetes client:** Go's defaults, which negotiate
-  `X25519MLKEM768` when the peer supports it and fall back to a classical
-  exchange otherwise. Our own clients always get the hybrid; a third-party
-  client (`curl`, an agent on the `mcp-broker-http` frontend) gets it only if
-  its TLS stack supports it, and the Kubernetes API server decides for the
-  Kubernetes client. Each server logs the first classical key exchange per
-  caller identity (certificate CN or OIDC subject, once per process, at most
-  1024 identities), so the exposed callers are visible, and an opt-in
+- **TLS servers:** Go's defaults, which negotiate `X25519MLKEM768` when the
+  peer supports it and fall back to a classical exchange otherwise. Our own
+  clients always get the hybrid; a third-party client (`curl`, an agent on the
+  `mcp-broker-http` frontend) gets it only if its TLS stack supports it. Each
+  server logs the first classical key exchange per caller identity
+  (certificate CN or OIDC subject, once per process, at most 1024
+  identities), so the exposed callers are visible, and an opt-in
   `require_pq_tls` per server refuses classical clients once none is left (#878,
   [OPERATIONS.md](OPERATIONS.md#tls-servers-who-still-connects-classically-require_pq_tls)).
   The signal is a log line, not a hash-chained audit record; a caller that is
   never seen again after a restart is reported again.
+- **Broker and signer → Kubernetes API server:** Go's defaults too (TLS 1.2
+  minimum), so the API server, or a TLS proxy in front of it, decides: an API
+  server built with Go ≥ 1.24 (Kubernetes ≥ 1.33) negotiates the hybrid, an
+  older one or a TLS 1.2-only load balancer falls back to a classical
+  exchange. The audit log records the exchange of each call (`tls_kex`, on the
+  broker's action records and the signer's mint records), and
+  `require_pq_kex` on a cluster restricts both clients to the ML-KEM hybrids
+  over TLS 1.3, failing the call instead. See
+  [OPERATIONS.md § Adding a Kubernetes cluster](OPERATIONS.md#21-adding-a-kubernetes-cluster-optional).
 - **Broker → host SSH:** `mlkem768x25519-sha256` is offered first and is
   negotiated by OpenSSH ≥ 9.9. An older sshd falls back to
   `curve25519-sha256`: the broker does not implement `sntrup761x25519-sha512`,
@@ -765,6 +773,9 @@ signature in the system is classical today:
 **Operator actions:**
 - Upgrade target hosts to OpenSSH ≥ 9.9 (10.x preferred) and set
   `require_pq_kex` where the link must not fall back.
+- Run Kubernetes ≥ 1.33 (an API server built with Go ≥ 1.24), with any TLS
+  proxy in front of it on TLS 1.3 with the hybrid, and set `require_pq_kex`
+  on the cluster where the link must not fall back.
 - Keep pinning the host's **Ed25519** key: the broker cannot parse
   `ssh-mldsa44-ed25519@openssh.com` host keys, so pinning one breaks every
   connection to that host.
@@ -783,7 +794,7 @@ signature in the system is classical today:
 | Stolen cert reuse within TTL | **Accepted risk** — no revocation; bounded by minutes-long TTL |
 | Compromised agent, Kubernetes actions | **Partial** — layer-A default-deny action policy + approval; layer-B is the SA's RBAC (a bound token grants the SA's whole RBAC for its TTL, not one call — gap #10) |
 | Audit-log tail truncation by a writer of the log directory | **Accepted residual** — interior tampering is detected, newest-record loss is not; ship off-host and compare (gap #14) |
-| Recorded traffic decrypted later by a quantum adversary | **Mitigated** on internal TLS; **partial** on SSH (needs OpenSSH ≥ 9.9 on the host, enforceable with `require_pq_kex`) and on TLS with third-party clients (gap #15; observable per caller, enforceable with `require_pq_tls`) |
+| Recorded traffic decrypted later by a quantum adversary | **Mitigated** on internal TLS; **partial** on SSH (needs OpenSSH ≥ 9.9 on the host, enforceable with `require_pq_kex`), on Kubernetes (needs an API server built with Go ≥ 1.24, enforceable per cluster with `require_pq_kex`) and on TLS with third-party clients (gap #15; observable per caller, enforceable with `require_pq_tls`) |
 | Signatures forged by a quantum adversary | **Open** — all signatures are classical; the audit log is the long-lived one, the SSH CA is blocked upstream (gap #15) |
 | Signer/operator compromise | **Out of scope** — trusted root |
 

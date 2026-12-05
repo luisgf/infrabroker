@@ -170,6 +170,14 @@ type Entry struct {
 	// It shows which connections were protected by the post-quantum hybrid
 	// (#864). Empty when no SSH connection was made.
 	SSHKex string `json:"ssh_kex,omitempty"`
+	// TLSKex is the Kubernetes counterpart: the TLS key exchange of the call
+	// to the API server, e.g. "X25519MLKEM768" (post-quantum hybrid),
+	// "X25519" (classical) or "X25519 (TLS 1.2)" when the server is not on
+	// TLS 1.3. Set on the broker's k8s records for the action call and on the
+	// signer's k8s "issued" record for the TokenRequest call; empty when no
+	// call reached the API server (#877). omitempty keeps older records
+	// byte-identical, so their signatures still verify.
+	TLSKex string `json:"tls_kex,omitempty"`
 
 	// AI-action firewall: command policy decision traceability.
 	PolicyRule string `json:"policy_rule,omitempty"` // command_policy rule that matched

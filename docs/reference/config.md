@@ -270,6 +270,7 @@ Every configuration field, extracted from the Go structs (field · JSON key · t
 |---|---|---|
 | `api_server` | `string` | Connectivity — exposed to the broker via /v1/clusters. |
 | `ca_cert` | `string` | path to the cluster CA bundle (PEM) |
+| `require_pq_kex` | `bool` | RequirePQKex makes the broker (each action) and the signer (each token mint) offer only the post-quantum hybrid key exchanges over TLS 1.3 when they call this cluster's API server, failing the call instead of falling back to a classical key exchange or TLS 1.2. Needs an API server built with Go >= 1.24 (Kubernetes >= 1.33); a TLS proxy in front of it must support the hybrids too. Off by default (#877). |
 | `token_file` | `string` | TokenFile is the signer's minter credential for this cluster: a ServiceAccount token whose entire RBAC is `create` on `serviceaccounts/token` for the bound SAs below. Never exposed. |
 | `token_ttl_seconds` | `int` | TokenTTLSeconds bounds the minted bound-token lifetime. 0 selects 600; the valid range is [600, 900] (TokenRequest refuses less than 600). |
 | `groups` | `[]string` | Groups / AllowedCallers: same RBAC semantics as HostPolicy. |
