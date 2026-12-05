@@ -532,7 +532,7 @@ func minterTargets(clusters signer.ClusterTable) map[string]k8s.MinterTarget {
 	targets := make(map[string]k8s.MinterTarget, len(clusters))
 	for name, cp := range clusters {
 		targets[name] = k8s.MinterTarget{
-			Target:    k8s.Target{APIServer: cp.APIServer, CAPEM: cp.CAPEM},
+			Target:    k8s.Target{APIServer: cp.APIServer, CAPEM: cp.CAPEM, RequirePQKex: cp.RequirePQKex},
 			TokenFile: cp.TokenFile,
 		}
 	}

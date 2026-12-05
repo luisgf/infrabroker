@@ -226,6 +226,7 @@ JSON object mapping cluster name → cluster info object.
 | `ca_cert_pem` | string | PEM bundle of the cluster CA (public material; the broker pins it). The signer parses `ca_cert` at (re)load and publishes only its re-encoded `CERTIFICATE` blocks — a file that is empty, does not parse, or carries any other block type (e.g. a private key) fails the load. |
 | `groups` | []string | RBAC groups the cluster belongs to, used for the same per-user filtering as hosts. |
 | `extra_resources` | []object | Per-cluster CRD resource definitions (`resource`, `group`, `version`, `kind`, `namespaced`) extending the curated core table. |
+| `require_pq_kex` | bool | The broker must negotiate a post-quantum hybrid key exchange (`X25519MLKEM768`, `SecP256r1MLKEM768` or `SecP384r1MLKEM1024`) over TLS 1.3 with this API server and fails the call otherwise. Omitted when false (#877). |
 
 **Notes:**
 
@@ -1223,6 +1224,7 @@ serial in the `Accepted certificate` log line.
 | `elevation` | Sudo target, e.g., `"sudo:root"` or `"sudo:deploy"` (omitted if no escalation). On `approval_granted` / `approval_declined` it is the elevation the command was presented to the human with (#468). |
 | `pty` | `true` if a PTY was allocated (omitted otherwise); on `approval_granted` / `approval_declined`, whether the presented command requested one (#468). |
 | `ssh_kex` | SSH key exchange the broker negotiated with each hop, comma-separated in chain order (bastions first, target last), e.g. `mlkem768x25519-sha256` (post-quantum hybrid) or `curve25519-sha256` (classical). Set on the broker's `executed` and `session_open` records and on an execution `error` after the connection was made; omitted otherwise (#864). |
+| `tls_kex` | TLS key exchange of a Kubernetes call to the API server, e.g. `X25519MLKEM768` (post-quantum hybrid), `X25519` (classical) or `X25519 (TLS 1.2)` (TLS 1.2 has no post-quantum key exchange). Set on the broker's k8s `executed` record and on an execution `error` after the call reached the API server (the action call), and on the signer's k8s `issued` record (its TokenRequest call); omitted otherwise (#877). |
 | `policy_rule` | `command_policy` rule that drove the decision (omitted if none). |
 | `dry_run` | `true` if the entry is a dry-run simulation (nothing executed). |
 | `warning` | Advisory warning, e.g. command-policy audit mode would have denied or required approval. |

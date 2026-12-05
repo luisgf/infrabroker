@@ -307,6 +307,12 @@
       "prod-k8s": {
         "api_server": "https://10.0.0.5:6443",
         "ca_cert": "pki/prod-k8s-ca.crt",
+        // Refuse a classical TLS key exchange with this API server: the broker
+        // and the signer offer only the post-quantum ML-KEM hybrids over TLS 1.3
+        // and fail the call otherwise. Needs an API server (and any TLS proxy in
+        // front of it) built with Go >= 1.24, i.e. Kubernetes >= 1.33. Off by
+        // default; check tls_kex in the audit log before turning it on.
+        "require_pq_kex": false,
         // The minter credential: a ServiceAccount token whose only RBAC is create
         // on serviceaccounts/token for the SAs below. Rotate it out-of-band; the
         // signer re-reads it per mint.

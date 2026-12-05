@@ -148,7 +148,7 @@ func (e *Engine) K8sExecute(ctx context.Context, c Caller, cluster string, actio
 		if errors.Is(err, ErrUpstream) {
 			outcome = "error"
 		}
-		e.auditK8s(c, cluster, canonical, 0, outcome, nil, err)
+		e.auditK8s(c, cluster, canonical, 0, outcome, nil, err, "")
 		return nil, err
 	}
 	if dryRun {
@@ -161,7 +161,7 @@ func (e *Engine) K8sExecute(ctx context.Context, c Caller, cluster string, actio
 		if issued.Decision != nil && !issued.Decision.Allowed {
 			outcome = "dry_run_denied"
 		}
-		_ = e.auditK8s(c, cluster, canonical, 0, outcome, issued.Decision, nil)
+		_ = e.auditK8s(c, cluster, canonical, 0, outcome, issued.Decision, nil, "")
 		return &K8sResult{DryRun: issued.Decision}, nil
 	}
 	if issued.K8sToken == "" {
@@ -171,14 +171,15 @@ func (e *Engine) K8sExecute(ctx context.Context, c Caller, cluster string, actio
 		// approval-gated action an agent keeps asking for must leave a trace
 		// in the broker log, not zero lines. Best-effort: nothing ran and no
 		// token was minted, so there is no result to withhold.
-		_ = e.auditK8s(c, cluster, canonical, 0, "approval_required", issued.Decision, nil)
+		_ = e.auditK8s(c, cluster, canonical, 0, "approval_required", issued.Decision, nil, "")
 		return nil, approvalError(cluster, issued.Decision, ExecOptions{})
 	}
 
 	// Run the action with the ephemeral token, then let it fall out of scope.
-	client, err := k8s.NewClient(k8s.Target{APIServer: ci.APIServer, CAPEM: []byte(ci.CACertPEM)}, issued.K8sToken, 30*time.Second)
+	target := k8s.Target{APIServer: ci.APIServer, CAPEM: []byte(ci.CACertPEM), RequirePQKex: ci.RequirePQKex}
+	client, err := k8s.NewClient(target, issued.K8sToken, 30*time.Second)
 	if err != nil {
-		e.auditK8s(c, cluster, canonical, issued.Serial, "error", issued.Decision, err)
+		e.auditK8s(c, cluster, canonical, issued.Serial, "error", issued.Decision, err, "")
 		return nil, err
 	}
 	out, runErr := runK8sAction(ctx, client, def, action, manifest, opts)
@@ -190,13 +191,15 @@ func (e *Engine) K8sExecute(ctx context.Context, c Caller, cluster string, actio
 	// persisted (the action already ran — the documented residual).
 	// The error returned to the model has the bound ServiceAccount redacted from
 	// the API server's Forbidden message (#669); the operator-side audit record
-	// keeps the unredacted text.
+	// keeps the unredacted text, and the TLS error behind a refused
+	// require_pq_kex handshake (#877).
 	auditErr := runErr
-	var se *k8s.StatusError
-	if errors.As(runErr, &se) {
-		auditErr = errors.New(se.Detail())
+	if runErr != nil {
+		auditErr = errors.New(k8s.AuditDetail(runErr))
 	}
-	if aerr := e.auditK8s(c, cluster, canonical, issued.Serial, outcome, issued.Decision, auditErr, manifest...); aerr != nil {
+	// tls_kex is the key exchange of the call to the API server, or empty if
+	// the call never got past the handshake (#877).
+	if aerr := e.auditK8s(c, cluster, canonical, issued.Serial, outcome, issued.Decision, auditErr, client.TLSKex(), manifest...); aerr != nil {
 		return nil, aerr
 	}
 	if runErr != nil {
@@ -260,7 +263,9 @@ func (e *Engine) k8sPreflightDenied(c Caller, host string, err error) error {
 // auditK8s records a k8s action decision. Like auditE it returns an error in
 // fail-closed mode so the "executed" caller withholds the result; the denial and
 // error call sites treat it best-effort (the action did not complete anyway).
-func (e *Engine) auditK8s(c Caller, cluster, canonical string, serial uint64, outcome string, dec *signer.DecisionInfo, err error, manifest ...byte) error {
+// tlsKex is the key exchange of the call to the API server (Client.TLSKex),
+// empty when no call was made (#877).
+func (e *Engine) auditK8s(c Caller, cluster, canonical string, serial uint64, outcome string, dec *signer.DecisionInfo, err error, tlsKex string, manifest ...byte) error {
 	e.mu.RLock()
 	ci, ok := e.clusters[cluster]
 	e.mu.RUnlock()
@@ -284,6 +289,7 @@ func (e *Engine) auditK8s(c Caller, cluster, canonical string, serial uint64, ou
 		Serial:         serial,
 		Outcome:        outcome,
 		TargetType:     signer.TargetTypeK8s,
+		TLSKex:         tlsKex,
 		// A dry-run record is flagged like the SSH path's (Entry.DryRun), so
 		// broker-ctl audit show renders [dry-run] for k8s simulations too
 		// (#599); the outcome name alone is not what the renderer keys on.

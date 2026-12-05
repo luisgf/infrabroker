@@ -101,12 +101,12 @@ type fakeMinter struct {
 	fail            bool
 }
 
-func (m *fakeMinter) MintToken(_ context.Context, cluster, ns, sa string, ttl time.Duration) (string, time.Time, error) {
+func (m *fakeMinter) MintToken(_ context.Context, cluster, ns, sa string, ttl time.Duration) (k8s.MintedToken, error) {
 	m.cluster, m.ns, m.sa, m.ttl = cluster, ns, sa, ttl
 	if m.fail {
-		return "", time.Time{}, context.DeadlineExceeded
+		return k8s.MintedToken{}, context.DeadlineExceeded
 	}
-	return "tok-" + sa, time.Now().Add(ttl), nil
+	return k8s.MintedToken{Token: "tok-" + sa, Expiry: time.Now().Add(ttl)}, nil
 }
 
 func k8sIntent(action K8sAction) Intent {
@@ -866,8 +866,8 @@ func TestHostAllowlistActiveCoversClusters(t *testing.T) {
 // binding and the API path (#455).
 type leakyMinter struct{}
 
-func (leakyMinter) MintToken(_ context.Context, cluster, ns, sa string, _ time.Duration) (string, time.Time, error) {
-	return "", time.Time{}, fmt.Errorf("minting token for %s/%s on %q: k8s: POST /api/v1/namespaces/%s/serviceaccounts/%s/token: 401 Unauthorized", ns, sa, cluster, ns, sa)
+func (leakyMinter) MintToken(_ context.Context, cluster, ns, sa string, _ time.Duration) (k8s.MintedToken, error) {
+	return k8s.MintedToken{}, fmt.Errorf("minting token for %s/%s on %q: k8s: POST /api/v1/namespaces/%s/serviceaccounts/%s/token: 401 Unauthorized", ns, sa, cluster, ns, sa)
 }
 
 // TestSignK8sMintFailureIsGenericUpstreamError locks in #455: a mint failure is

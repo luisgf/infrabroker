@@ -172,6 +172,10 @@ type WireClusterInfo struct {
 	CACertPEM      string        `json:"ca_cert_pem"`
 	Groups         []string      `json:"groups,omitempty"`
 	ExtraResources []ResourceDef `json:"extra_resources,omitempty"`
+	// RequirePQKex: the broker must negotiate a post-quantum hybrid key
+	// exchange over TLS 1.3 with this cluster's API server or fail the call
+	// (#877).
+	RequirePQKex bool `json:"require_pq_kex,omitempty"`
 }
 
 // ResourceDef is the wire alias for a k8s resource definition, so the broker
@@ -193,6 +197,7 @@ type ClusterInfo struct {
 	CACertPEM      string
 	Groups         []string
 	ExtraResources []ResourceDef
+	RequirePQKex   bool
 }
 
 // WireHostInfo contains the connectivity and capability data for a host as
@@ -587,6 +592,7 @@ func (r *Remote) FetchClusters(ctx context.Context, onBehalfOf string) (map[stri
 			CACertPEM:      c.CACertPEM,
 			Groups:         c.Groups,
 			ExtraResources: c.ExtraResources,
+			RequirePQKex:   c.RequirePQKex,
 		}
 	}
 	return clusters, nil

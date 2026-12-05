@@ -276,12 +276,17 @@ func TestMinter(t *testing.T) {
 		"prod-cluster": {Target: Target{APIServer: f.srv.URL, CAPEM: f.caPEM}, TokenFile: tokFile},
 	})
 
-	tok, exp, err := m.MintToken(context.Background(), "prod-cluster", "agents", "infrabroker-agent", 10*time.Minute)
+	minted, err := m.MintToken(context.Background(), "prod-cluster", "agents", "infrabroker-agent", 10*time.Minute)
 	if err != nil {
 		t.Fatalf("MintToken: %v", err)
 	}
-	if tok != "ephemeral-tok" || !exp.Equal(expiry) {
-		t.Errorf("token/expiry = %q/%v", tok, exp)
+	if minted.Token != "ephemeral-tok" || !minted.Expiry.Equal(expiry) {
+		t.Errorf("token/expiry = %q/%v", minted.Token, minted.Expiry)
+	}
+	// The mint records its own key exchange for the signer's issued record;
+	// a default Go server and client negotiate the hybrid (#877).
+	if minted.TLSKex != "X25519MLKEM768" {
+		t.Errorf("TLSKex = %q, want X25519MLKEM768", minted.TLSKex)
 	}
 	if got := f.lastReq.URL.Path; got != "/api/v1/namespaces/agents/serviceaccounts/infrabroker-agent/token" {
 		t.Errorf("token path = %q", got)
@@ -298,7 +303,7 @@ func TestMinter(t *testing.T) {
 		t.Errorf("TokenRequest body = %s", f.lastBody)
 	}
 
-	if _, _, err := m.MintToken(context.Background(), "nope", "a", "b", time.Minute); err == nil {
+	if _, err := m.MintToken(context.Background(), "nope", "a", "b", time.Minute); err == nil {
 		t.Error("unknown cluster must fail")
 	}
 }

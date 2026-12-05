@@ -199,7 +199,10 @@ func (s *server) respondSignK8s(w http.ResponseWriter, caller string, req signer
 		return false
 	}
 	// Issuance gate: no durable "issued" record, no bound token in the response.
-	if aerr := s.auditK8s(caller, req, issued.K8sAction, issued.Serial, "issued", issued.Decision, nil); aerr != nil {
+	// The record carries the key exchange of the TokenRequest call (#877).
+	rec := s.k8sAuditEntry(caller, req, issued.K8sAction, issued.Serial, "issued", issued.Decision, nil)
+	rec.TLSKex = issued.K8sMintTLSKex
+	if aerr := s.appendK8sAudit(rec); aerr != nil {
 		writeAuditUnavailable(w)
 		return false
 	}
@@ -238,7 +241,18 @@ func (s *server) respondSignK8s(w http.ResponseWriter, caller string, req signer
 // auditEmission it returns an error in fail-closed mode so the caller denies the
 // request (no bound token leaves the signer) when the log cannot be written.
 func (s *server) auditK8s(caller string, req signer.WireRequest, action *signer.K8sAction, serial uint64, outcome string, dec *signer.DecisionInfo, err error) error {
-	signRequestsTotal.With(outcome).Inc()
+	return s.appendK8sAudit(s.k8sAuditEntry(caller, req, action, serial, outcome, dec, err))
+}
+
+// appendK8sAudit counts and appends a record built by k8sAuditEntry. Split from
+// auditK8s so the "issued" path can add the mint's tls_kex first (#877).
+func (s *server) appendK8sAudit(e audit.Entry) error {
+	signRequestsTotal.With(e.Outcome).Inc()
+	return s.appendAudit(e)
+}
+
+// k8sAuditEntry builds the record auditK8s appends; see auditK8s.
+func (s *server) k8sAuditEntry(caller string, req signer.WireRequest, action *signer.K8sAction, serial uint64, outcome string, dec *signer.DecisionInfo, err error) audit.Entry {
 	host := s.k8sAuditHost(req.Host)
 	if action == nil {
 		action = &signer.K8sAction{
@@ -283,7 +297,7 @@ func (s *server) auditK8s(caller string, req signer.WireRequest, action *signer.
 	if err != nil {
 		e.Err = err.Error()
 	}
-	return s.appendAudit(e)
+	return e
 }
 
 // k8sAuditHost is the audited Host for a cluster: its api_server when known,
@@ -354,6 +368,10 @@ func (s *server) handleClusters(w http.ResponseWriter, r *http.Request) {
 			APIServer: cp.APIServer,
 			CACertPEM: string(cp.CAPEM),
 			Groups:    cp.Groups,
+			// The broker enforces it on every action call; dropping it here
+			// would let the broker silently fall back to a classical key
+			// exchange with the API server (#877).
+			RequirePQKex: cp.RequirePQKex,
 		}
 		for _, rd := range cp.ExtraResources {
 			wire.ExtraResources = append(wire.ExtraResources, signer.ResourceDef{
