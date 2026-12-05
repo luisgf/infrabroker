@@ -32,12 +32,15 @@ func testHop(t *testing.T, hostKey ssh.PublicKey) Hop {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// A principal is required: x/crypto >= v0.59 refuses to sign a
+	// certificate with an empty ValidPrincipals.
 	cert := &ssh.Certificate{
-		Key:         sshPub,
-		CertType:    ssh.UserCert,
-		KeyId:       "test",
-		ValidAfter:  uint64(time.Now().Add(-time.Minute).Unix()),
-		ValidBefore: uint64(time.Now().Add(time.Minute).Unix()),
+		Key:             sshPub,
+		CertType:        ssh.UserCert,
+		KeyId:           "test",
+		ValidPrincipals: []string{"u"},
+		ValidAfter:      uint64(time.Now().Add(-time.Minute).Unix()),
+		ValidBefore:     uint64(time.Now().Add(time.Minute).Unix()),
 	}
 	if err := cert.SignCert(rand.Reader, caSigner); err != nil {
 		t.Fatal(err)

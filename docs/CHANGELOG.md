@@ -84,6 +84,10 @@
   gains both rows, and OPERATIONS.md warns against `GODEBUG=tlsmlkem=0`.
 
 ### Internal
+- **SSH test certificates carry a principal** — the `internal/ssh` test
+  helper signed a user certificate with no principals, which
+  `golang.org/x/crypto` v0.59 now refuses to sign. Production signing already
+  requires one; this unblocks the x/crypto bump.
 - **`gorilla/websocket` bumped for GO-2026-6278** — the WebSocket client used
   by the Slack approval bridge (indirectly, through `slack-go` socketmode)
   generated frame mask keys with a weak PRNG. It is now pinned to upstream
