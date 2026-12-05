@@ -200,7 +200,7 @@ journalctl -u infrabroker-signer -f                   # logs go to the journal
 Policy changes (`hosts`, `callers`, `command_policies`, CA keys) do **not**
 need a restart: `sudo systemctl reload infrabroker-signer` (SIGHUP), or
 `broker-ctl reload`, or `auto_reload_seconds`. `listen`, TLS material,
-`audit_log` / `audit_key` / `audit_fail_mode`, `redact`, `state_db`,
+`audit_log` / `audit_key` / `audit_pq_key` / `audit_fail_mode`, `redact`, `state_db`,
 `monitor_listen`, `max_grant_ttl_seconds` and `auto_reload_seconds` are read
 once at startup and require a restart — a reload silently keeps the old value.
 Local `broker-ctl` edits of the service-owned `signer.json` must run as root

@@ -239,6 +239,10 @@ type Log struct {
 	writeCount  uint64 // committed writes so far (never resets)
 	syncedCount uint64 // highest writeCount durably fsynced
 	syncing     bool   // a leader is fsyncing right now
+
+	// cp is the hybrid-checkpoint state (#866); nil = checkpoints disabled
+	// (no audit_pq_key). See checkpoint.go.
+	cp *checkpointer
 }
 
 // Open opens (or creates) the audit file in append mode and prepares signing.
@@ -268,6 +272,9 @@ func Open(path string, signKey ed25519.PrivateKey) (*Log, error) {
 	if err := l.restoreChain(); err != nil {
 		lock.Release()
 		return nil, fmt.Errorf("restoring audit chain: %w", err)
+	}
+	if l.seq == 0 {
+		l.adoptInterruptedRotationSidecar()
 	}
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
 	if err != nil {
@@ -412,6 +419,9 @@ func (l *Log) maybeRotate() {
 	}
 	l.syncedCount = l.writeCount
 	l.syncCond.Broadcast()
+	// Cover the closing segment's last record with a hybrid checkpoint while it
+	// is still the active file (#866).
+	l.checkpointBeforeRotateLocked()
 	rotPath := rotatedSegmentPath(l.path, time.Now().UTC())
 	// Close and drop the handle up front. From here l.f is either reassigned to
 	// a valid file or left nil — it is NEVER left pointing at the closed handle,
@@ -430,6 +440,7 @@ func (l *Log) maybeRotate() {
 		log.Printf("warning: audit log rotation failed (%v); continuing with original file", err)
 		return
 	}
+	l.moveSidecarAfterRotateLocked(rotPath)
 	// Rename succeeded: the new file starts a fresh per-file sequence; the
 	// prev_hash chain still links across the boundary via l.prevHash. Reset seq
 	// now (before the reopen) so a recovered reopen still starts the file at 1.
@@ -614,7 +625,11 @@ func (l *Log) doAppend(e Entry) error {
 	l.writeCount++
 	myCount := l.writeCount
 
-	return l.syncTo(myCount)
+	if err := l.syncTo(myCount); err != nil {
+		return err
+	}
+	l.afterAppendLocked()
+	return nil
 }
 
 // rollbackPartialWrite removes the fragment a failed Write left on disk (#814).
@@ -781,14 +796,23 @@ func (l *Log) syncTo(count uint64) error {
 	return nil
 }
 
-// Close closes the underlying file and releases the single-writer lock.
+// Close writes a final checkpoint when checkpoints are enabled and records were
+// appended since the last one, closes the underlying file and releases the
+// single-writer lock.
 func (l *Log) Close() error {
+	l.stopCheckpoints() // before mu: the ticker takes mu
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	// Wait for any in-flight group-commit fsync so we do not close the file out
 	// from under the leader.
 	for l.syncing {
 		l.syncCond.Wait()
+	}
+	if l.cp != nil {
+		if l.cp.since > 0 {
+			l.tryCheckpointLocked("shutdown")
+		}
+		l.cp.closeFile()
 	}
 	var ferr error
 	if l.f != nil { // nil: a prior open failure left no handle to close

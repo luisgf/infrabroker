@@ -108,6 +108,20 @@ type Config struct {
 	AuditLog string `json:"audit_log"`
 	AuditKey string `json:"audit_key"`
 
+	// AuditPQKey: optional path to a 32-byte ML-DSA-65 seed (32 random bytes,
+	// e.g. `head -c 32 /dev/urandom`, owner-only like audit_key). When set, the
+	// audit log gets periodic hybrid
+	// checkpoints over its chain head, signed with BOTH the Ed25519 audit_key and
+	// this key, in `<audit_log>.checkpoints`, so a future forger of Ed25519 cannot
+	// rewrite checkpointed history (#866). Empty = Ed25519 only, as before.
+	// Read at startup.
+	AuditPQKey string `json:"audit_pq_key,omitempty"`
+	// AuditCheckpointEntries: records between two checkpoints (default 1000).
+	AuditCheckpointEntries int `json:"audit_checkpoint_entries,omitempty"`
+	// AuditCheckpointSeconds: a checkpoint is also written this often while
+	// records keep arriving (default 900 = 15 min).
+	AuditCheckpointSeconds int `json:"audit_checkpoint_seconds,omitempty"`
+
 	// AuditFailMode governs what happens when the control-plane audit log cannot
 	// be written for an approval-critical record (the approval decision and the
 	// grant that hands out a certificate/token). "" and "closed" fail closed
@@ -222,6 +236,9 @@ func main() {
 		log.Fatalf("audit: %v", err)
 	}
 	defer auditLog.Close()
+	if err := auditLog.ConfigureCheckpoints("control-plane", cfg.AuditPQKey, cfg.AuditCheckpointEntries, cfg.AuditCheckpointSeconds); err != nil {
+		log.Fatalf("audit: %v", err)
+	}
 	auditFailClosed, err := audit.FailClosed(cfg.AuditFailMode)
 	if err != nil {
 		log.Fatalf("%v", err)

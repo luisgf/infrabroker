@@ -266,8 +266,8 @@ If the new config is invalid, the current state is preserved intact.
 
 **Notes:**
 
-- `listen`, TLS material, `audit_log` / `audit_key` / `audit_fail_mode`,
-  `redact`, `state_db`, `monitor_listen`, `max_grant_ttl_seconds` and
+- `listen`, TLS material, `audit_log` / `audit_key` / `audit_pq_key` /
+  `audit_fail_mode`, `redact`, `state_db`, `monitor_listen`, `max_grant_ttl_seconds` and
   `auto_reload_seconds` are read once at startup and require a full restart — a
   reload silently keeps the old value. See
   [OPERATIONS.md §3](OPERATIONS.md#3-hot-reload).

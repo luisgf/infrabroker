@@ -764,8 +764,8 @@ The signer re-reads `signer.json` without restarting, atomically replacing the
 `envelope_mldsa_key`, and the CA key(s). If the new config is invalid (including a
 bad cluster rule, an unreadable `token_file`, or a `ca_cert` that is missing,
 empty, unparsable, or holds any non-`CERTIFICATE` PEM block), the previous
-state is preserved. `listen`, TLS, `audit_log` / `audit_key` / `audit_fail_mode`,
-`redact`, `state_db`, `monitor_listen`, `max_grant_ttl_seconds` and
+state is preserved. `listen`, TLS, `audit_log` / `audit_key` / `audit_pq_key` /
+`audit_fail_mode`, `redact`, `state_db`, `monitor_listen`, `max_grant_ttl_seconds` and
 `auto_reload_seconds` are read once at startup and require a full restart — a
 reload silently keeps the old value.
 
@@ -1407,7 +1407,69 @@ broker-ctl audit verify --log signer_audit.log --key pki/signer_audit.seed
 # off-host copy).
 # Single-file verify accepts the first prev_hash as an unchecked seed; --all does not.
 broker-ctl audit verify --log audit.log --all --key pki/audit.seed
+
+# With audit_pq_key set: also verify the hybrid post-quantum checkpoints and
+# report the last PQ-protected seq (see below)
+broker-ctl audit verify --log audit.log --all --key pki/audit.seed --pq-key pki/audit_pq.seed
 ```
+
+#### Post-quantum audit checkpoints (`audit_pq_key`)
+
+Every audit record is signed with Ed25519. That signature is the one in the
+system that must hold for years, and a future quantum computer that can forge
+Ed25519 could rewrite a suffix of the chain and re-sign it; the SHA-256 links do
+not stop that (THREAT_MODEL gap #15). `audit_pq_key` adds periodic **hybrid
+checkpoints**: a small record over the chain head (`seq`, the SHA-256 of that
+record's line, the time, and the cadence promise `every`) signed with **both**
+the Ed25519 `audit_key` and an ML-DSA-65 key, valid only if both signatures
+verify. Because the chain is hash-linked, one checkpoint protects every record
+up to its head, so only checkpoints carry the 3.3 KB ML-DSA signature.
+
+- **Opt-in.** Without `audit_pq_key` nothing changes; each service logs
+  `audit_pq_key not set: the audit log is signed with Ed25519 only` at startup.
+  `infrabroker init` generates `pki/signer_audit_pq.seed` and
+  `pki/audit_pq.seed` and sets them in the configs it writes. On an existing
+  install, create the key once per service next to its `audit_key`, with the
+  same owner and mode, and restart (the `deploy/` layout shown):
+
+  ```bash
+  sudo sh -c 'umask 027 && head -c 32 /dev/urandom > /etc/infrabroker/pki/signer/signer_audit_pq.seed &&
+    chown root:infrabroker-signer /etc/infrabroker/pki/signer/signer_audit_pq.seed'
+  # signer.json: "audit_pq_key": "/etc/infrabroker/pki/signer/signer_audit_pq.seed"
+  ```
+
+  It applies to the signer's, the broker's and the control plane's audit logs
+  (each has its own `audit_pq_key`). The first checkpoint, at startup, covers the
+  whole existing history.
+- **Where they go.** `<audit_log>.checkpoints`, one JSON object per line, `0600`
+  like the log. On rotation the closing segment gets a checkpoint over its last
+  record and its sidecar is renamed with it (`<log>.<timestamp>.checkpoints`). The
+  log lines themselves are unchanged, so older `broker-ctl` versions still verify
+  the log (they ignore the sidecar). **Ship and retain the sidecars with the
+  segments** (`audit.log*` already matches them) and prune them together.
+- **When.** At startup on a non-empty log (or after the first record on an
+  empty one), every `audit_checkpoint_entries` records (default 1000), every
+  `audit_checkpoint_seconds` while records keep arriving (default 900), before a
+  rotation, and on a clean shutdown. A failed checkpoint write never fails the
+  audited action (the record is already durable): it logs a warning, counts
+  `audit_checkpoint_failures_total`, and is retried on the next record.
+- **Verifying.** `--pq-key` takes the ML-DSA seed and needs `--key` (both
+  signatures are checked). The output states the newest record a valid
+  checkpoint covers and how many records after it rest on Ed25519 alone. It
+  **fails** when a checkpoint matches no record (a covered record was rewritten,
+  or the log truncated below it), when more than `every` records pass between
+  two checkpoints or after the last one, when a rotated segment does not end on
+  a checkpoint (`--all`), when a checkpoint has only one valid signature, and
+  when no checkpoint covers the log at all (a log older than `audit_pq_key`
+  must be verified without `--pq-key`).
+- **What it does not cover.** The records after the newest checkpoint (at most
+  `every` records, or `audit_checkpoint_seconds` of activity) rest on Ed25519
+  alone, and a consistent truncation of the log *and* its sidecar back to an
+  earlier checkpoint is not detectable locally, even followed by up to `every`
+  records forged by an attacker who can forge Ed25519 (gap #14: compare with
+  the off-host copy).
+- **Key custody.** Treat `audit_pq_key` like `audit_key`: owner-only, backed
+  up, archived with the log, and never rotated (it signs the history).
 
 #### Exporting the audit log to WORM / SIEM
 
@@ -1436,7 +1498,9 @@ What to ship, and how:
 
 - **Include the rotated segments.** Rotation renames the file to
   `<log>.<YYYYMMDDTHHMMSSZ>` (with a `.<n>` suffix on same-second collisions), so
-  glob `audit.log*` to follow the live file and every segment. Exclude the
+  glob `audit.log*` to follow the live file and every segment. The same glob
+  picks up the post-quantum checkpoint sidecars (`*.checkpoints`, with
+  `audit_pq_key`); ship them too, since `verify --pq-key` needs them. Exclude the
   audit-repair quarantine file `<log>.corrupt-*` — it is quarantined, not part of
   the chain.
 - **Ship each line verbatim and in order.** Do not parse-and-re-encode the JSON or
@@ -1578,6 +1642,7 @@ Generated locally — **never commit `pki/` to git** (it holds private keys).
 | `pki/broker.{key,crt}` | Broker client cert (CN=broker-1) | 2036 |
 | `pki/audit.seed` | Ed25519 seed for the broker log | do not rotate (breaks the chain) |
 | `pki/signer_audit.seed` | Ed25519 seed for the signer log | do not rotate (breaks the chain) |
+| `pki/audit_pq.seed`, `pki/signer_audit_pq.seed` | ML-DSA-65 seeds for the post-quantum audit checkpoints (`audit_pq_key`) | do not rotate (they sign the history) |
 
 > Production CA custody belongs in an HSM/KMS/Secure Enclave. The seam is ready:
 > `ca.LoadCAFromPEM` returns an `ssh.Signer`; replace it with

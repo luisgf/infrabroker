@@ -28,6 +28,31 @@
   upgrade its shim **first**, because an older shim refuses v2 envelopes and
   fails closed on a pair line. Then pin the pair, set `envelope_version 2` on
   the signer, wait 5 minutes and run `--require-v2` (docs/OPERATIONS.md § 2.2).
+- **Post-quantum checkpoints for the audit logs (#866)** — every audit record
+  is Ed25519-signed and SHA-256-chained, which a future quantum forger of
+  Ed25519 could rewrite and re-sign. A new opt-in `audit_pq_key` (a 32-byte
+  ML-DSA-65 seed, in `signer.json`, the broker's `config.json` and the control
+  plane config) makes each service write hybrid checkpoints to
+  `<audit_log>.checkpoints`: the chain head (`seq` and the hash of that
+  record's line) signed with both the Ed25519 audit key and ML-DSA-65, valid
+  only if both verify. They are written at startup, every
+  `audit_checkpoint_entries` records (default 1000), every
+  `audit_checkpoint_seconds` while records arrive (default 900), before a
+  rotation (the sidecar moves with its segment) and on a clean shutdown. The
+  log lines are unchanged, so existing logs and older `broker-ctl` versions
+  keep verifying. `broker-ctl audit verify --pq-key <seed>` (with `--key`)
+  checks them and reports the last post-quantum protected `seq` and how many
+  newer records rest on Ed25519 alone; it fails when a covered record was
+  rewritten, when checkpoints are missing where the writer promised one, or
+  when the log has none at all. Without the key nothing changes and each
+  service logs once that its audit log is Ed25519-only. `infrabroker init`
+  now generates `pki/signer_audit_pq.seed` and `pki/audit_pq.seed` and sets
+  them. A failed checkpoint write never fails the audited action; it is
+  counted in `audit_checkpoint_failures_total`. Ship and retain the
+  `*.checkpoints` sidecars with the log segments. Uses only Go's
+  `crypto/mldsa`, through `internal/pqsig`, which now serves both parameter
+  sets: ML-DSA-44 for sealed-exec envelopes, ML-DSA-65 for the audit
+  checkpoints.
 - **TLS servers report classical key exchanges per caller, and can require the
   post-quantum hybrids (#878)** — the signer, control plane, `serve-http` and
   `serve-mcp-http` accept classical TLS key exchanges on purpose, but nothing

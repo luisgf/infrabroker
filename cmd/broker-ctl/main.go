@@ -24,6 +24,7 @@ import (
 	"bufio"
 	"bytes"
 	"crypto/ed25519"
+	"crypto/mldsa"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -2344,9 +2345,10 @@ func cmdAuditVerify(args []string) {
 	fs := flag.NewFlagSet("audit verify", flag.ExitOnError)
 	logPath := fs.String("log", "", "path to audit log file (required)")
 	keyPath := fs.String("key", "", "path to audit seed file for Ed25519 signature verification (optional)")
+	pqKeyPath := fs.String("pq-key", "", "path to the service's audit_pq_key (ML-DSA-65 seed): also verify the hybrid checkpoints in <log>.checkpoints and report what is post-quantum protected; requires --key")
 	all := fs.Bool("all", false, "verify the whole chain across rotated segments (<log> plus <log>.<timestamp> files), checking cross-file linkage so a dropped/truncated segment is detected")
 	fs.Usage = func() {
-		fmt.Fprintln(os.Stderr, "Usage: broker-ctl audit verify --log <path> [--key seed-path] [--all]")
+		fmt.Fprintln(os.Stderr, "Usage: broker-ctl audit verify --log <path> [--key seed-path [--pq-key pq-seed-path]] [--all]")
 		fs.PrintDefaults()
 	}
 	must(fs.Parse(args))
@@ -2354,19 +2356,20 @@ func cmdAuditVerify(args []string) {
 		fs.Usage()
 		os.Exit(1)
 	}
-
-	// Derive public key from seed if provided.
+	if *pqKeyPath != "" && *keyPath == "" {
+		fatalf("--pq-key needs --key: a checkpoint is valid only if both its Ed25519 and its ML-DSA-65 signature verify")
+	}
 	var pubKey ed25519.PublicKey
 	if *keyPath != "" {
-		seed, err := os.ReadFile(*keyPath)
+		pubKey = auditPubFromSeed(*keyPath)
+	}
+	var pqPub *mldsa.PublicKey
+	if *pqKeyPath != "" {
+		k, err := audit.LoadCheckpointKey(*pqKeyPath)
 		if err != nil {
-			fatalf("read key: %v", err)
+			fatalf("read pq key: %v", err)
 		}
-		if len(seed) < ed25519.SeedSize {
-			fatalf("seed file too short (need %d bytes, got %d)", ed25519.SeedSize, len(seed))
-		}
-		privKey := ed25519.NewKeyFromSeed(seed[:ed25519.SeedSize])
-		pubKey = privKey.Public().(ed25519.PublicKey)
+		pqPub = k.PublicKey()
 	}
 
 	reportf := func(format string, args ...any) {
@@ -2374,15 +2377,11 @@ func cmdAuditVerify(args []string) {
 	}
 
 	var total, errs int
+	var rep audit.CheckpointReport
 	if *all {
-		total, errs = audit.VerifySegments(*logPath, pubKey, reportf)
+		total, errs, rep = audit.VerifySegmentsCheckpoints(*logPath, pubKey, pqPub, reportf)
 	} else {
-		f, err := os.Open(*logPath)
-		if err != nil {
-			fatalf("open log: %v", err)
-		}
-		defer f.Close()
-		total, errs = audit.Verify(f, pubKey, reportf)
+		total, errs, rep = audit.VerifyFileCheckpoints(*logPath, pubKey, pqPub, reportf)
 	}
 
 	scope := "chain intact"
@@ -2395,9 +2394,35 @@ func cmdAuditVerify(args []string) {
 		} else {
 			fmt.Printf("OK: %d entries, %s (pass --key to also verify signatures)\n", total, scope)
 		}
-	} else {
+	}
+	printCheckpointReport(os.Stdout, rep, total, pqPub != nil)
+	if errs > 0 {
 		fmt.Fprintf(os.Stderr, "FAIL: %d entries checked, %d error(s) found\n", total, errs)
 		os.Exit(1)
+	}
+}
+
+// printCheckpointReport states what the hybrid checkpoints protect (#866): the
+// newest record a valid Ed25519 + ML-DSA-65 checkpoint covers, and that every
+// record after it rests on Ed25519 alone. Without --pq-key it only notes that
+// checkpoints exist and were not checked.
+func printCheckpointReport(w io.Writer, rep audit.CheckpointReport, total int, verified bool) {
+	if !verified {
+		if rep.Sidecars > 0 {
+			fmt.Fprintf(w, "PQ: %d checkpoint file(s) present but not verified: pass --pq-key (with --key) to check them\n", rep.Sidecars)
+		}
+		return
+	}
+	if !rep.Protected {
+		fmt.Fprintf(w, "PQ: no record is covered by a valid hybrid checkpoint: all %d rest on Ed25519 alone\n", total)
+		return
+	}
+	fmt.Fprintf(w, "PQ: %d valid hybrid checkpoint(s) (Ed25519 + ML-DSA-65); records up to seq %d of %s (checkpoint signed %s) are post-quantum protected\n",
+		rep.Checkpoints, rep.LastSeq, rep.LastFile, rep.LastTime.Format(time.RFC3339))
+	if rep.Unprotected > 0 {
+		fmt.Fprintf(w, "PQ: the %d record(s) after seq %d rest on Ed25519 alone until the next checkpoint\n", rep.Unprotected, rep.LastSeq)
+	} else {
+		fmt.Fprintln(w, "PQ: no record after it: the whole verified chain is covered")
 	}
 }
 

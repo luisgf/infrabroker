@@ -35,6 +35,17 @@
   "audit_log": "audit.log",
   "audit_key": "pki/audit.seed",
 
+  // Post-quantum audit checkpoints (#866), opt-in: path to a 32-byte ML-DSA-65
+  // seed, created once like audit_key (umask 077; head -c 32 /dev/urandom >
+  // pki/audit_pq.seed; never rotate it, it signs the log's history). When set, the
+  // chain head is signed with BOTH audit_key and this key every
+  // audit_checkpoint_entries records (default 1000), every
+  // audit_checkpoint_seconds while records arrive (default 900), on rotation and
+  // on shutdown, into <audit_log>.checkpoints. Verify with
+  // 'broker-ctl audit verify --all --key <seed> --pq-key <pq seed>'. Empty = the
+  // log is Ed25519-only, as before (logged once at startup). Read at startup.
+  "audit_pq_key": "",
+
   // What happens when the audit log cannot be written. "closed" (default): the
   // action (ssh_execute, session open/exec, file transfer, k8s) is denied with
   // "audit unavailable" and its result withheld — no durable record, no result.

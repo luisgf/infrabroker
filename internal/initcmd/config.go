@@ -32,6 +32,7 @@ type signerJSON struct {
 	CAKey                string                          `json:"ca_key"`
 	AuditLog             string                          `json:"audit_log"`
 	AuditKey             string                          `json:"audit_key"`
+	AuditPQKey           string                          `json:"audit_pq_key"`
 	AuditFailMode        string                          `json:"audit_fail_mode"`
 	MaxTTLSeconds        int                             `json:"max_ttl_seconds"`
 	MonitorListen        string                          `json:"monitor_listen"`
@@ -58,6 +59,7 @@ type brokerJSON struct {
 	Signer                signerClientJSON `json:"signer"`
 	AuditLog              string           `json:"audit_log"`
 	AuditKey              string           `json:"audit_key"`
+	AuditPQKey            string           `json:"audit_pq_key"`
 	AuditFailMode         string           `json:"audit_fail_mode"`
 	MaxTTLSeconds         int              `json:"max_ttl_seconds"`
 	HostsRefreshSeconds   int              `json:"hosts_refresh_seconds"`
@@ -90,6 +92,7 @@ func buildSignerJSON(hosts []starterHost, absRoot string) signerJSON {
 		CAKey:         filepath.Join(absRoot, "pki", "ssh_ca"),
 		AuditLog:      filepath.Join(absRoot, "signer_audit.log"),
 		AuditKey:      filepath.Join(absRoot, "pki", "signer_audit.seed"),
+		AuditPQKey:    filepath.Join(absRoot, "pki", "signer_audit_pq.seed"),
 		AuditFailMode: "closed",
 		MaxTTLSeconds: 300,
 		MonitorListen: "127.0.0.1:9160",
@@ -135,6 +138,7 @@ func buildBrokerJSON(absRoot string) brokerJSON {
 		},
 		AuditLog:              filepath.Join(absRoot, "audit.log"),
 		AuditKey:              filepath.Join(absRoot, "pki", "audit.seed"),
+		AuditPQKey:            filepath.Join(absRoot, "pki", "audit_pq.seed"),
 		AuditFailMode:         "closed",
 		MaxTTLSeconds:         300,
 		HostsRefreshSeconds:   30,
