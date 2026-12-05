@@ -1,6 +1,37 @@
 # Changelog
 
-## [Unreleased]
+## [v3.3.0] - 2026-12-06
+
+Post-quantum hardening (#862): the internal TLS links now require an ML-KEM
+hybrid key exchange, the key exchange negotiated over SSH, towards Kubernetes
+and by each TLS caller is audited or reported and can be enforced
+(`require_pq_kex`, `require_pq_tls`), and two long-lived signatures gain an
+opt-in hybrid Ed25519 + ML-DSA form: sealed-exec envelopes (v2) and audit-log
+checkpoints. Every new setting is off by default. Also new: the
+single-instance posture is enforced with a file lock.
+
+**Upgrade notes.** Two defaults change:
+
+- **One process per audit log (#859, #860).** A second signer, control plane
+  or broker on the same `audit_log` / `state_db` now refuses to start. A
+  redeploy that starts the new process before the old one has stopped fails
+  until the old one is gone, and two stdio MCP clients or sessions on the same
+  config leave the second without the infrabroker tools: give each its own
+  `audit_log`.
+- **Internal TLS clients offer only the ML-KEM hybrids (#865).** A link from
+  the broker, the control plane, `broker-ctl` or `approval-bridge` to the
+  signer that crosses a proxy with an older TLS stack, or runs under
+  `GODEBUG=tlsmlkem=0`, now fails the handshake.
+
+Order of upgrade: the broker and the control plane must be at least as new as
+the signer before `require_pq_kex` takes effect. For sealed-exec v2, upgrade
+the host's shim first, then pin the pair, set `envelope_version: 2`, wait 5
+minutes and run `install-shim.sh --require-v2`. Ship and retain the new
+`*.checkpoints` sidecars with the audit log segments.
+
+Exercised against real OpenSSH 10.0 / 9.2 servers and Kubernetes 1.35 / 1.30
+API servers. Not exercised end to end: the control plane relay,
+`serve-mcp-http` with OIDC, and bastion hops.
 
 ### Added
 - **Sealed-exec envelope v2 with a hybrid Ed25519 + ML-DSA-44 signature
@@ -34,17 +65,26 @@
   ML-DSA-65 seed, in `signer.json`, the broker's `config.json` and the control
   plane config) makes each service write hybrid checkpoints to
   `<audit_log>.checkpoints`: the chain head (`seq` and the hash of that
-  record's line) signed with both the Ed25519 audit key and ML-DSA-65, valid
-  only if both verify. They are written at startup, every
-  `audit_checkpoint_entries` records (default 1000), every
-  `audit_checkpoint_seconds` while records arrive (default 900), before a
-  rotation (the sidecar moves with its segment) and on a clean shutdown. The
+  record's line) and the checkpoint period, signed with both the Ed25519 audit
+  key and ML-DSA-65, valid only if both verify. They are written at startup,
+  every `audit_checkpoint_entries` records (default 1000), at the end of every
+  `audit_checkpoint_seconds` period (default 900) in which records arrived,
+  even if the log then goes quiet, before a rotation (the sidecar moves with
+  its segment) and on a clean shutdown. The
   log lines are unchanged, so existing logs and older `broker-ctl` versions
   keep verifying. `broker-ctl audit verify --pq-key <seed>` (with `--key`)
   checks them and reports the last post-quantum protected `seq` and how many
   newer records rest on Ed25519 alone; it fails when a covered record was
-  rewritten, when checkpoints are missing where the writer promised one, or
-  when the log has none at all. Without the key nothing changes and each
+  rewritten, when checkpoints are missing where the writer promised one, when
+  the log has none at all, or when records follow the newest checkpoint
+  although its signed time plus its period plus a 2-minute grace has passed
+  (#884): removed checkpoints, a service that stopped uncleanly and has not
+  restarted, or failing checkpoint writes. A copy of a live log taken earlier
+  legitimately ends in such a tail; verify it with `--accept-stale-tail`.
+  What stays undetected is a rewrite of the last `audit_checkpoint_seconds` +
+  2 minutes of activity, and a consistent truncation of the log and its
+  sidecar back to a checkpoint, which is only visible against the off-host
+  copy. Without the key nothing changes and each
   service logs once that its audit log is Ed25519-only. `infrabroker init`
   now generates `pki/signer_audit_pq.seed` and `pki/audit_pq.seed` and sets
   them. A failed checkpoint write never fails the audited action; it is
@@ -53,28 +93,6 @@
   `crypto/mldsa`, through `internal/pqsig`, which now serves both parameter
   sets: ML-DSA-44 for sealed-exec envelopes, ML-DSA-65 for the audit
   checkpoints.
-- **Audit checkpoints: the time cadence is now verifiable (#884)** — with the
-  first version of the checkpoints, a forger of Ed25519 could rewrite the
-  newest records, re-sign the chain and delete the checkpoints at or after the
-  rewrite, and `audit verify --pq-key` still passed as long as fewer than
-  `every` (1000) records followed the newest checkpoint left: on a quiet log,
-  weeks of history. Each checkpoint now also signs its period (`period_ms`,
-  from `audit_checkpoint_seconds`), the writer keeps it (records that arrive
-  in a period are checkpointed when it ends, even if the log then goes quiet,
-  and the first record after a quiet period is checkpointed as it is
-  written), and the verifier **fails** when records follow the newest
-  checkpoint although its signed time plus its period plus a 2-minute grace
-  has passed by the verifier's clock. The error says what it means: removed
-  checkpoints, a service that stopped uncleanly and has not restarted (its
-  next start covers the tail), or failing checkpoint writes. The forgeable
-  window shrinks to the last `audit_checkpoint_seconds` + 2 minutes of
-  activity; a consistent truncation of the log and its sidecar back to a
-  checkpoint, with nothing after it, is still only visible against the
-  off-host copy. A copy of a live log taken earlier legitimately ends in such
-  a tail: verify it with the new `--accept-stale-tail`, which says that it
-  accepted the tail on request. The checkpoint format changed in place
-  (unreleased): checkpoints written by a pre-release build of #866 have no
-  `period_ms` and no longer verify.
 - **TLS servers report classical key exchanges per caller, and can require the
   post-quantum hybrids (#878)** — the signer, control plane, `serve-http` and
   `serve-mcp-http` accept classical TLS key exchanges on purpose, but nothing
@@ -178,7 +196,9 @@
   it to `MaxInputLen`), and a larger body is answered `413` with a message that
   names the limit. The broker's signing client also stops HTML-escaping the
   request. `docs/OPERATIONS.md` § 2.2 "Command length" now gives, for v1 and v2
-  separately, what works end to end. The most one of these two mTLS endpoints
+  separately, what works end to end. `serve-http`'s `POST /v1/ssh_run` still
+  caps its own request body at 64 KiB with the bare `invalid request`; that
+  section says so. The most one of these two mTLS endpoints
   now buffers per request is 448 KiB, up from 64 KiB.
 - **`require_pq_tls` is no longer a silent no-op on a signer reload (#886)** —
   setting it in `signer.json` and sending `SIGHUP` logged a normal reload while
@@ -209,8 +229,8 @@
   applies today (traffic recorded now, decrypted later), is covered on internal
   TLS and on SSH to hosts with OpenSSH 9.9 or later; TLS with third-party
   clients depends on their stack; nothing is encrypted at rest. Every signature
-  is still classical: the audit log is the long-lived one (hybrid checkpoints
-  planned), and a post-quantum SSH CA is blocked upstream. The summary table
+  is still classical unless opted in: the audit log is the long-lived one
+  (hybrid checkpoints, #866), and a post-quantum SSH CA is blocked upstream. The summary table
   gains both rows, and OPERATIONS.md warns against `GODEBUG=tlsmlkem=0`.
 - **Microsoft Entra ID as the OIDC issuer** — OPERATIONS §6 gains a verified recipe
   for running the HTTP frontend and the signer's `end_user_oidc` against Entra ID,
@@ -245,6 +265,8 @@
   with the fix; `slack-go` still requires v1.5.3). The bridge talks to Slack
   over TLS, so the practical exposure was low, but the finding failed the
   required `govulncheck` check on every pull request.
+- **Dependency bumps** — `actions/setup-go` 7.0.0 -> 7.1.0 (#854) and
+  `mkdocs-material` 9.8.1 -> 9.8.2 (#856).
 
 ## [v3.2.0] - 2026-11-18
 
