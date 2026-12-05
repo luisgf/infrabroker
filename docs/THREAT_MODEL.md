@@ -88,8 +88,8 @@ without it. A compromised broker or control plane cannot forge certificates.
   prefer the hybrid but still accept classical clients (`curl` on OpenSSL
   < 3.5, agents on older runtimes). Those clients' own traffic is therefore
   only as protected as their TLS stack allows. Do not set
-  `GODEBUG=tlsmlkem=0`: on a server it drops the hybrid for every client, and
-  on our clients it makes every connection fail.
+  `GODEBUG=tlsmlkem=0`: on a server it drops the hybrid for every client (the
+  server logs a warning), and our clients refuse to start under it.
 - **The broker sends an intent, not constraints.** The signer derives every
   certificate constraint from policy; the broker cannot widen its own grant.
 - **Per-group RBAC** (broker CN → `allowed_groups`) and optional per-host

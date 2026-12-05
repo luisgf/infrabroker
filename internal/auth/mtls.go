@@ -8,6 +8,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"fmt"
+	"log"
 	"net/http"
 	"os"
 	"slices"
@@ -28,6 +29,16 @@ var pqKeyExchanges = []tls.CurveID{tls.X25519MLKEM768, tls.SecP256r1MLKEM768, tl
 // broker's mTLS frontend) can still connect classically. Setting
 // CurvePreferences on a server, or GODEBUG=tlsmlkem=0, would silently drop the
 // hybrid for every client that is not ours; tests pin the default (#865).
+// Both server configs log a warning when the process runs with tlsmlkem=0.
+
+// warnTLSMLKEMOff is the server-side warning for GODEBUG=tlsmlkem=0. The
+// server still starts: third-party clients keep working classically, and our
+// own clients fail the handshake, which this message explains.
+func warnTLSMLKEMOff() {
+	if tlsMLKEMDisabled() {
+		log.Printf("warning: GODEBUG sets tlsmlkem=0 — this TLS server will not negotiate a post-quantum key exchange with any client, and the internal clients (broker, control plane, broker-ctl, approval-bridge) will fail the handshake because they require one; remove tlsmlkem=0 from the environment (#865)")
+	}
+}
 
 // ServerTLSConfig returns a *tls.Config that requires mTLS with clients signed
 // by clientCAFile, presenting the (serverCertFile, serverKeyFile) pair.
@@ -44,6 +55,7 @@ func ServerTLSConfig(serverCertFile, serverKeyFile, clientCAFile string) (*tls.C
 	if !pool.AppendCertsFromPEM(caPEM) {
 		return nil, fmt.Errorf("invalid client CA: %s", clientCAFile)
 	}
+	warnTLSMLKEMOff()
 	return &tls.Config{
 		Certificates: []tls.Certificate{cert},
 		ClientAuth:   tls.RequireAndVerifyClientCert,
@@ -61,6 +73,7 @@ func ServerTLSConfigNoClientAuth(serverCertFile, serverKeyFile string) (*tls.Con
 	if err != nil {
 		return nil, fmt.Errorf("loading server cert: %w", err)
 	}
+	warnTLSMLKEMOff()
 	return &tls.Config{
 		Certificates: []tls.Certificate{cert},
 		MinVersion:   tls.VersionTLS13,
@@ -78,8 +91,12 @@ func ServerTLSConfigNoClientAuth(serverCertFile, serverKeyFile string) (*tls.Con
 // downgrading (a server built or run with GODEBUG=tlsmlkem=0, or a proxy in
 // between with an older TLS stack). GODEBUG=tlsmlkem=0 on the client side
 // removes the hybrids from Go's defaults, which leaves nothing to offer, so it
-// fails closed too (#865).
+// fails closed too (#865); ClientTLSConfig refuses it up front with an error
+// that names the setting, instead of a handshake error at the first request.
 func ClientTLSConfig(certFile, keyFile, serverCAFile string) (*tls.Config, error) {
+	if tlsMLKEMDisabled() {
+		return nil, fmt.Errorf("GODEBUG sets tlsmlkem=0, which disables the post-quantum key exchange this client requires on internal links; remove tlsmlkem=0 from the environment (#865)")
+	}
 	cert, err := tls.LoadX509KeyPair(certFile, keyFile)
 	if err != nil {
 		return nil, fmt.Errorf("loading client cert: %w", err)
