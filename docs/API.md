@@ -50,7 +50,7 @@ scoped certificate.
 
 **Auth:** mTLS client certificate. CN identifies the broker.  
 **Content-Type:** `application/json`  
-**Max body size:** 64 KiB
+**Max body size:** 448 KiB (458,752 bytes): 6 bytes for each of the 64 KiB a `command` may have (the most Go's JSON encoder makes of one byte) plus 64 KiB for the other fields. A larger body is answered `413` naming the limit. The control plane's `POST /v1/sign` has the same limit.
 
 **Request body:**
 
@@ -130,6 +130,7 @@ For a k8s request, `command` must equal the **canonical action** `<verb> <resour
 | `401 Unauthorized` | Missing or invalid mTLS client certificate. |
 | `403 Forbidden` | Host not in caller's allowed groups (RBAC); or policy denied (sudo not allowed, PTY not allowed, file transfer not allowed (`allow_file_transfer=false`), invalid `sudo_user`, `shell`/`pty` session requested on a host with `command_policy`, `role: "bastion"` requested for a host with a `command_policy`, `on_behalf_of` from a non-trusted forwarder, etc.). Note: a `ttl_seconds` above the host cap is silently clamped to the cap, not rejected. |
 | `405 Method Not Allowed` | Request method is not `POST`. |
+| `413 Request Entity Too Large` | The body is over the 448 KiB limit. The message names it: `request body too large: the limit is 458752 bytes (enough for a command of 65536 bytes however it is escaped)`. |
 | `429 Too Many Requests` | Per-CN rate limit exceeded (`sign_rate_limit_per_min` > 0). Keyed on the authenticated mTLS CN, checked before the body is parsed; carries a `Retry-After` header (seconds). Not audited per rejection by design. |
 | `502 Bad Gateway` | The policy allowed the intent but the signer could not sign: CA backend failure (ssh-agent unreachable, Azure Key Vault `Sign` error, local key), a sealed-exec preflight on a host with `sealed_exec` while the signer has no `envelope_key` (or no `envelope_mldsa_key` for a host with `envelope_version` 2), or (k8s) a failed TokenRequest. The body is a generic `host "<name>": certificate signing failed` / `cluster "<name>": token minting failed` — the agent socket path, vault details and SA binding stay in the signer's log and audit record (outcome `error`, not `denied`). The broker treats it as an upstream failure. |
 

@@ -1045,11 +1045,10 @@ func (s *server) handleSign(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// A2: limit the request body to prevent OOM from oversized payloads.
-	r.Body = http.MaxBytesReader(w, r.Body, 64*1024) // 64 KiB is more than enough
-	var req signer.WireRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, "invalid request", http.StatusBadRequest)
+	// A2: limit the request body to prevent OOM from oversized payloads; the
+	// limit is derived from the broker's command cap (signer.MaxSignBodyBytes).
+	req, bodyOK := signer.ReadSignRequest(w, r)
+	if !bodyOK {
 		return
 	}
 

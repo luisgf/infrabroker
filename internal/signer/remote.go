@@ -138,6 +138,58 @@ type WireRequest struct {
 	LearnApprovalID string `json:"learn_approval_id,omitempty"`
 }
 
+// SignCommandLen is the longest command the sign endpoints are sized for. It
+// mirrors broker.MaxInputLen, which this package cannot import (the broker
+// imports it); TestSignBodyLimitCoversMaxInputLen in internal/broker fails if
+// the two drift apart.
+const SignCommandLen = 64 * 1024
+
+// SignOtherFieldsLen budgets every field of a WireRequest except Command, key
+// names and punctuation included: identifiers (each at most 1 KiB, and 6 bytes
+// of JSON per byte at worst), the public key, the end-user groups, the bearer
+// token. 64 KiB is the whole body limit these endpoints had before #885, so no
+// request that fitted then is refused now.
+const SignOtherFieldsLen = 64 * 1024
+
+// MaxSignBodyBytes caps the body of POST /v1/sign, on the signer and on the
+// control plane relay alike. Go's encoder writes <, > and & as <, >,
+// & (6 bytes), and a control character or an invalid UTF-8 byte also
+// takes 6, so the command alone can take 6 * 64 KiB = 384 KiB; the other
+// fields add 64 KiB: 448 KiB in all. Clients of this repo encode without HTML
+// escaping, but an older broker still escapes, so the limit keeps covering the
+// worst case.
+const MaxSignBodyBytes = 6*SignCommandLen + SignOtherFieldsLen
+
+// marshalSignRequest encodes a request the way the services read it, without
+// HTML escaping (a command dense in <, > and & stays 1 byte per character).
+func marshalSignRequest(wr WireRequest) ([]byte, error) {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(wr); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
+// ReadSignRequest reads and decodes a /v1/sign body under MaxSignBodyBytes. On
+// failure it has already answered: 413 naming the limit for an oversized body,
+// 400 "invalid request" for anything else that does not parse.
+func ReadSignRequest(w http.ResponseWriter, r *http.Request) (WireRequest, bool) {
+	var req WireRequest
+	r.Body = http.MaxBytesReader(w, r.Body, MaxSignBodyBytes)
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		var tooBig *http.MaxBytesError
+		if errors.As(err, &tooBig) {
+			http.Error(w, fmt.Sprintf("request body too large: the limit is %d bytes (enough for a command of %d bytes however it is escaped)", MaxSignBodyBytes, SignCommandLen), http.StatusRequestEntityTooLarge)
+			return req, false
+		}
+		http.Error(w, "invalid request", http.StatusBadRequest)
+		return req, false
+	}
+	return req, true
+}
+
 // WireResponse is the service response to /v1/sign.
 type WireResponse struct {
 	Certificate string `json:"certificate,omitempty"` // authorized_keys line of the cert (empty in dry-run)
@@ -300,7 +352,7 @@ func (r *Remote) SignIntent(ctx context.Context, in Intent) (*Issued, error) {
 	} else if in.PublicKey != nil {
 		wr.PublicKey = string(ssh.MarshalAuthorizedKey(in.PublicKey))
 	}
-	body, err := json.Marshal(wr)
+	body, err := marshalSignRequest(wr)
 	if err != nil {
 		return nil, err
 	}
