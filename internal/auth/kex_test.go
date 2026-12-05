@@ -3,6 +3,7 @@ package auth
 import (
 	"crypto/tls"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -178,5 +179,99 @@ func TestRequirePQKexRefusesTLSMLKEMOff(t *testing.T) {
 	}
 	if _, err := ServerTLSConfig(p.serverCert, p.serverKey, p.caFile, RequirePQKex(false)); err != nil {
 		t.Fatalf("without the setting the server still starts (warning only): %v", err)
+	}
+}
+
+// TestRequirePQKexLiveFollowsTheRequirement is the reload contract (#886): a
+// running server's requirement flips for new handshakes, in both directions,
+// and a refused value leaves the previous one in force.
+func TestRequirePQKexLiveFollowsTheRequirement(t *testing.T) {
+	p := newTestPKI(t)
+	var req PQRequirement
+	srv, err := ServerTLSConfig(p.serverCert, p.serverKey, p.caFile, RequirePQKexLive(&req))
+	if err != nil {
+		t.Fatal(err)
+	}
+	classical := mustClientTLS(t, p).Clone()
+	classical.CurvePreferences = []tls.CurveID{tls.X25519, tls.CurveP256}
+
+	if _, _, err := handshake(t, srv, classical); err != nil {
+		t.Fatalf("not required: a classical client must connect: %v", err)
+	}
+	if err := req.Set(true); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := handshake(t, srv, classical); err == nil {
+		t.Fatal("required after Set(true): a classical client was accepted")
+	}
+	if c, _, err := handshake(t, srv, mustClientTLS(t, p)); err != nil || c != tls.X25519MLKEM768 {
+		t.Fatalf("required: a hybrid client must connect with X25519MLKEM768: %v %v", c, err)
+	}
+	if err := req.Set(false); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := handshake(t, srv, classical); err != nil {
+		t.Fatalf("turned off again: a classical client must connect: %v", err)
+	}
+}
+
+// TestPQRequirementRefusesTLSMLKEMOff: under tlsmlkem=0 turning the
+// requirement on is refused and the value in force does not change; turning it
+// off still works. Not parallel: it sets the env.
+func TestPQRequirementRefusesTLSMLKEMOff(t *testing.T) {
+	var req PQRequirement
+	t.Setenv("GODEBUG", "tlsmlkem=0")
+	err := req.Set(true)
+	if err == nil || !strings.Contains(err.Error(), "require_pq_tls") || !strings.Contains(err.Error(), "tlsmlkem=0") {
+		t.Fatalf("want an error naming require_pq_tls and tlsmlkem=0, got %v", err)
+	}
+	if req.Required() {
+		t.Fatal("a refused Set(true) changed the requirement")
+	}
+	if err := req.Check(true); err == nil {
+		t.Fatal("Check(true) must refuse under tlsmlkem=0")
+	}
+	if err := req.Check(false); err != nil {
+		t.Fatalf("Check(false): %v", err)
+	}
+}
+
+// TestRequirePQKexLiveKeepsHTTP2 pins that switching the requirement on does
+// not lose ALPN: the handshake config returned from GetConfigForClient is not
+// the one http.Server adds h2 to, so it must carry the protocols itself.
+func TestRequirePQKexLiveKeepsHTTP2(t *testing.T) {
+	p := newTestPKI(t)
+	var req PQRequirement
+	srvCfg, err := ServerTLSConfig(p.serverCert, p.serverKey, p.caFile, RequirePQKexLive(&req))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	hs := &http.Server{TLSConfig: srvCfg, Handler: http.NotFoundHandler()}
+	go func() { _ = hs.ServeTLS(ln, "", "") }()
+	defer hs.Close()
+
+	proto := func() string {
+		cli := mustClientTLS(t, p).Clone()
+		cli.ServerName = "localhost"
+		cli.NextProtos = []string{"h2", "http/1.1"}
+		c, err := tls.Dial("tcp", ln.Addr().String(), cli)
+		if err != nil {
+			t.Fatalf("dial: %v", err)
+		}
+		defer c.Close()
+		return c.ConnectionState().NegotiatedProtocol
+	}
+	if got := proto(); got != "h2" {
+		t.Fatalf("not required: ALPN = %q, want h2", got)
+	}
+	if err := req.Set(true); err != nil {
+		t.Fatal(err)
+	}
+	if got := proto(); got != "h2" {
+		t.Fatalf("required: ALPN = %q, want h2", got)
 	}
 }

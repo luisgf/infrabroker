@@ -241,6 +241,15 @@ ML-KEM hybrids and a client without one fails the handshake. It is off by
 default, per server, and the server refuses to start with
 `GODEBUG=tlsmlkem=0`, which would leave it nothing to offer.
 
+Whether a change needs a restart depends on the server. **The signer applies
+`require_pq_tls` on a reload** (`broker-ctl reload`, `SIGHUP`, `auto_reload_seconds`
+or a policy mutation), in both directions, to the handshakes that start after it:
+connections already open keep the key exchange they negotiated. A reload that sets
+it under `GODEBUG=tlsmlkem=0` is refused and the previous config stays in force,
+like any other bad reload. **The control plane, `serve-http` and `serve-mcp-http`
+have no reload**: read it again by restarting them, and check the startup line
+and the `warning: ... classical TLS key exchange` lines before relying on it.
+
 > **TLS:** the internal TLS links need no configuration: they are
 > post-quantum (`X25519MLKEM768`) or fail. Do not set `GODEBUG=tlsmlkem=0` in
 > a unit file, container image or environment: on a server it drops the
@@ -784,13 +793,19 @@ The signer re-reads `signer.json` without restarting, atomically replacing the
 **hosts policy**, the **Kubernetes clusters**, `command_policies` /
 `group_command_policies`, `callers`, `reload_callers`, `trusted_forwarders`,
 `sign_rate_limit_per_min`, `end_user_oidc`, `max_ttl_seconds`, `envelope_key`,
-`envelope_mldsa_key`, and the CA key(s). If the new config is invalid (including a
+`envelope_mldsa_key`, `require_pq_tls` (for new TLS handshakes), and the CA key(s). If the new config is invalid (including a
 bad cluster rule, an unreadable `token_file`, or a `ca_cert` that is missing,
 empty, unparsable, or holds any non-`CERTIFICATE` PEM block), the previous
 state is preserved. `listen`, TLS, `audit_log` / `audit_key` / `audit_pq_key` /
 `audit_fail_mode`, `redact`, `state_db`, `monitor_listen`, `max_grant_ttl_seconds` and
-`auto_reload_seconds` are read once at startup and require a full restart — a
-reload silently keeps the old value.
+`auto_reload_seconds` are read once at startup and require a full restart. A
+reload that finds one of them changed in the file keeps the running value **and
+says so**: one `reload: warning: <setting> changed in the config but is read
+only at startup ...` log line per setting (on `SIGHUP` and the auto-reload too),
+and the same text in the `warnings` array of the `POST /v1/reload` answer, which
+`broker-ctl reload` prints to stderr. The control plane and the broker
+frontends (`serve-http`, `serve-mcp-http`) do not reload at all: every setting
+there, including `require_pq_tls`, is read at startup.
 
 ```bash
 broker-ctl reload          # POST /v1/reload (mTLS) when a signer URL resolves, else SIGHUP

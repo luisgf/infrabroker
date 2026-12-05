@@ -124,6 +124,9 @@ func (s *server) mutateAllow(host, pattern string, add bool) (int, error) {
 	if err != nil {
 		return 0, err
 	}
+	if err := s.checkPQTLS(cfg); err != nil {
+		return 0, err
+	}
 	if err := atomicWrite(s.cfgPath, newBytes); err != nil {
 		return 0, err
 	}

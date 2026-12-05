@@ -251,7 +251,8 @@ Hot-reload `signer.json` without restarting the service. Atomically replaces
 in memory the hosts policy, the Kubernetes clusters (`kubernetes.clusters`),
 `command_policies` / `group_command_policies`, `callers`, `reload_callers`,
 `trusted_forwarders`, `sign_rate_limit_per_min`, `end_user_oidc`,
-`max_ttl_seconds`, `envelope_key`, `envelope_mldsa_key`, the CA key (`ca_key`), and all per-group CA
+`max_ttl_seconds`, `envelope_key`, `envelope_mldsa_key`, `require_pq_tls` (for
+TLS handshakes that start after the reload), the CA key (`ca_key`), and all per-group CA
 keys (`ca_keys`).
 If the new config is invalid, the current state is preserved intact.
 
@@ -264,13 +265,16 @@ If the new config is invalid, the current state is preserved intact.
 |---|---|---|
 | `status` | string | Always `"ok"` on success. |
 | `hosts` | int | Number of hosts loaded from the new config. |
+| `warnings` | string[] | Only present when non-empty: one entry per restart-only setting (below) whose value in the file differs from the running one. The reload succeeded and the running value is kept. |
 
 **Notes:**
 
 - `listen`, TLS material, `audit_log` / `audit_key` / `audit_pq_key` /
   `audit_fail_mode`, `redact`, `state_db`, `monitor_listen`, `max_grant_ttl_seconds` and
-  `auto_reload_seconds` are read once at startup and require a full restart — a
-  reload silently keeps the old value. See
+  `auto_reload_seconds` are read once at startup and require a full restart. A
+  reload that finds one changed keeps the running value and lists it in
+  `warnings` (and logs it). A `require_pq_tls: true` under `GODEBUG=tlsmlkem=0`
+  is refused (`500`, previous config kept). See
   [OPERATIONS.md §3](OPERATIONS.md#3-hot-reload).
 - If `reload_callers` is empty in `signer.json`, this endpoint always returns
   `403`. HTTP reload is effectively disabled; `SIGHUP` still works locally.

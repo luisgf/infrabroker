@@ -57,7 +57,8 @@ type Config struct {
 	// one fails the handshake. Off by default, which keeps accepting classical
 	// clients (our own always negotiate the hybrid) and logs once per caller
 	// that negotiates a classical one. Refuses to start with GODEBUG=tlsmlkem=0
-	// (#878).
+	// (#878). Hot-reloadable: a reload applies it to new handshakes, in both
+	// directions, and refuses a reload that turns it on under tlsmlkem=0 (#886).
 	RequirePQTLS bool `json:"require_pq_tls,omitempty"`
 
 	// CA key custody.
@@ -306,6 +307,7 @@ func main() {
 		log.Printf("warning: state_db is not set — runtime grants, approve-and-learn waivers and freezes are volatile (lost on restart); a freeze via /v1/freeze needs allow_volatile (see: broker-ctl doctor --security)")
 	}
 
+	startupCfg := *cfg // restart-only settings as the running process uses them (#886)
 	local, err := buildState(context.Background(), cfg, grantStore)
 	if err != nil {
 		log.Fatalf("%v", err)
@@ -349,7 +351,13 @@ func main() {
 		log.Fatalf("%v", err)
 	}
 
-	tlsCfg, err := auth.ServerTLSConfig(cfg.ServerCert, cfg.ServerKey, cfg.ClientCA, auth.RequirePQKex(cfg.RequirePQTLS))
+	// require_pq_tls is read on every handshake (hot-reloadable, #886), so the
+	// listener never needs to be rebuilt to turn it on or off.
+	pqReq := &auth.PQRequirement{}
+	if err := pqReq.Set(cfg.RequirePQTLS); err != nil {
+		log.Fatalf("tls: %v", err)
+	}
+	tlsCfg, err := auth.ServerTLSConfig(cfg.ServerCert, cfg.ServerKey, cfg.ClientCA, auth.RequirePQKexLive(pqReq))
 	if err != nil {
 		log.Fatalf("tls: %v", err)
 	}
@@ -370,6 +378,8 @@ func main() {
 		auditFailClosed: auditFailClosed,
 		endUserVerifier: endUserVerifier,
 		endUserOIDCCfg:  cfg.EndUserOIDC,
+		pqTLS:           pqReq,
+		startup:         &startupCfg,
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/v1/sign", srv.handleSign)
@@ -598,6 +608,12 @@ type server struct {
 	// reachability).
 	endUserVerifier *oauth.Verifier
 	endUserOIDCCfg  *EndUserOIDCConfig
+
+	// pqTLS is require_pq_tls as the listener reads it per handshake; reload and
+	// policy mutations set it from the file. startup is the config the process
+	// started with, for the restart-only settings a reload cannot apply (#886).
+	pqTLS   *auth.PQRequirement
+	startup *Config
 
 	// writeMu serialises config mutations (POST/DELETE /v1/policy) AND reload()
 	// so a SIGHUP/auto-reload that started on an older file cannot swap memory
@@ -965,23 +981,85 @@ var afterReloadLock = func() {}
 // cannot persist a narrowing that this reload then overwrites with the
 // pre-mutation file it already read (#378).
 func (s *server) reload() (int, error) {
+	n, _, err := s.reloadWarn()
+	return n, err
+}
+
+// reloadWarn is reload plus the warnings for settings of the new file that the
+// running process cannot apply: they are logged here (so SIGHUP and the
+// auto-reload say it too) and returned for POST /v1/reload to report (#886).
+func (s *server) reloadWarn() (int, []string, error) {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 	afterReloadLock()
 	cfg, err := loadConfig(s.cfgPath)
 	if err != nil {
-		return 0, fmt.Errorf("config: %w", err)
+		return 0, nil, fmt.Errorf("config: %w", err)
 	}
 	local, err := buildState(context.Background(), cfg, s.grants)
 	if err != nil {
-		return 0, err
+		return 0, nil, err
 	}
 	endUserVerifier, err := s.endUserVerifierFor(cfg)
 	if err != nil {
-		return 0, err
+		return 0, nil, err
+	}
+	if err := s.checkPQTLS(cfg); err != nil {
+		return 0, nil, err
 	}
 	s.swapState(cfg, local, endUserVerifier)
-	return len(cfg.Hosts), nil
+	warnings := restartOnlyChanges(s.startup, cfg)
+	for _, w := range warnings {
+		log.Printf("reload: warning: %s", w)
+	}
+	return len(cfg.Hosts), warnings, nil
+}
+
+// checkPQTLS refuses, before anything is swapped, a require_pq_tls the process
+// cannot honour (GODEBUG=tlsmlkem=0), so the previous config stays in force
+// exactly as for any other bad reload.
+func (s *server) checkPQTLS(cfg *Config) error {
+	if s.pqTLS == nil {
+		return nil
+	}
+	return s.pqTLS.Check(cfg.RequirePQTLS)
+}
+
+// restartOnlyChanges names the settings whose value in cfg differs from the one
+// the running process started with. They are read once at startup, so a reload
+// keeps the old value; saying nothing made an edit look applied (#886). The
+// values are not printed: some are paths or redaction patterns.
+func restartOnlyChanges(running, cfg *Config) []string {
+	if running == nil {
+		return nil
+	}
+	settings := []struct {
+		name         string
+		before, then any
+	}{
+		{"listen", running.Listen, cfg.Listen},
+		{"server_cert", running.ServerCert, cfg.ServerCert},
+		{"server_key", running.ServerKey, cfg.ServerKey},
+		{"client_ca", running.ClientCA, cfg.ClientCA},
+		{"audit_log", running.AuditLog, cfg.AuditLog},
+		{"audit_key", running.AuditKey, cfg.AuditKey},
+		{"audit_pq_key", running.AuditPQKey, cfg.AuditPQKey},
+		{"audit_checkpoint_entries", running.AuditCheckpointEntries, cfg.AuditCheckpointEntries},
+		{"audit_checkpoint_seconds", running.AuditCheckpointSeconds, cfg.AuditCheckpointSeconds},
+		{"audit_fail_mode", running.AuditFailMode, cfg.AuditFailMode},
+		{"redact", running.Redact, cfg.Redact},
+		{"state_db", running.StateDB, cfg.StateDB},
+		{"monitor_listen", running.MonitorListen, cfg.MonitorListen},
+		{"max_grant_ttl_seconds", running.MaxGrantTTLSeconds, cfg.MaxGrantTTLSeconds},
+		{"auto_reload_seconds", running.AutoReloadSeconds, cfg.AutoReloadSeconds},
+	}
+	var out []string
+	for _, st := range settings {
+		if !reflect.DeepEqual(st.before, st.then) {
+			out = append(out, fmt.Sprintf("%s changed in the config but is read only at startup; the running signer keeps its previous value until it is restarted", st.name))
+		}
+	}
+	return out
 }
 
 // endUserVerifierFor returns the end-user verifier to install alongside cfg:
@@ -1017,6 +1095,10 @@ func (s *server) swapState(cfg *Config, local *signer.Local, verifier *oauth.Ver
 	s.signRateMin = cfg.SignRateLimitPerMin
 	s.endUserVerifier = verifier
 	s.endUserOIDCCfg = cfg.EndUserOIDC
+	if s.pqTLS != nil {
+		// Cannot fail: the callers checked it (checkPQTLS) before swapping.
+		_ = s.pqTLS.Set(cfg.RequirePQTLS)
+	}
 }
 
 func (s *server) handleSign(w http.ResponseWriter, r *http.Request) {
@@ -1426,14 +1508,18 @@ func (s *server) handleReload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	n, err := s.reload()
+	n, warnings, err := s.reloadWarn()
 	if err != nil {
 		s.auditReload(caller, 0, "reload-failed", err)
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
 	s.auditReload(caller, n, "reloaded", nil)
-	writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "hosts": n})
+	resp := map[string]any{"status": "ok", "hosts": n}
+	if len(warnings) > 0 {
+		resp["warnings"] = warnings
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 // auditReload records a reload operation in the audit log.

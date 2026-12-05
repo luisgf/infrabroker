@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"slices"
+	"sync/atomic"
 	"unicode"
 )
 
@@ -50,9 +51,63 @@ func RequirePQKex(require bool) ServerOption {
 			return nil
 		}
 		if tlsMLKEMDisabled() {
-			return fmt.Errorf("require_pq_tls is set but GODEBUG sets tlsmlkem=0, which disables the post-quantum key exchange it requires; remove tlsmlkem=0 from the environment or unset require_pq_tls (#878)")
+			return errRequirePQNeedsMLKEM
 		}
 		c.CurvePreferences = slices.Clone(pqKeyExchanges)
+		return nil
+	}
+}
+
+// PQRequirement is require_pq_tls as a value a running server reads on every
+// handshake, so a configuration reload can turn the requirement on or off for
+// new connections without touching the listener (#886). The zero value is "not
+// required". Connections already established keep the key exchange they
+// negotiated.
+type PQRequirement struct{ on atomic.Bool }
+
+// Check reports whether require can be applied, without applying it. It is the
+// same refusal RequirePQKex makes: GODEBUG=tlsmlkem=0 leaves nothing to offer.
+// A reload calls it before swapping anything so a refused value leaves the
+// previous configuration in force.
+func (r *PQRequirement) Check(require bool) error {
+	if require && tlsMLKEMDisabled() {
+		return errRequirePQNeedsMLKEM
+	}
+	return nil
+}
+
+// Set applies require for the handshakes that start after it returns.
+func (r *PQRequirement) Set(require bool) error {
+	if err := r.Check(require); err != nil {
+		return err
+	}
+	r.on.Store(require)
+	return nil
+}
+
+// Required reports the requirement currently in force.
+func (r *PQRequirement) Required() bool { return r.on.Load() }
+
+var errRequirePQNeedsMLKEM = fmt.Errorf("require_pq_tls is set but GODEBUG sets tlsmlkem=0, which disables the post-quantum key exchange it requires; remove tlsmlkem=0 from the environment or unset require_pq_tls (#878)")
+
+// RequirePQKexLive is RequirePQKex driven by r instead of a fixed value: while
+// r.Required() is true a handshake is served by a copy of the config that
+// offers only the ML-KEM hybrids, otherwise by the config itself, which is
+// exactly what a server without the option runs. The copy carries the ALPN
+// list net/http would add (h2, http/1.1), because http.Server adds it to its
+// own clone of the config and a config returned from GetConfigForClient would
+// otherwise lose HTTP/2. Use it only on a config served by an http.Server.
+func RequirePQKexLive(r *PQRequirement) ServerOption {
+	return func(c *tls.Config) error {
+		pq := c.Clone()
+		pq.CurvePreferences = slices.Clone(pqKeyExchanges)
+		pq.NextProtos = []string{"h2", "http/1.1"}
+		c.GetConfigForClient = func(*tls.ClientHelloInfo) (*tls.Config, error) {
+			if r.Required() {
+				return pq, nil
+			}
+			return nil, nil
+		}
 		return nil
 	}
 }

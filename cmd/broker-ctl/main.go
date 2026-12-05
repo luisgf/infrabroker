@@ -1523,9 +1523,15 @@ func reloadHTTP(client *http.Client, url string) (int, error) {
 	var result struct {
 		Status string `json:"status"`
 		Hosts  int    `json:"hosts"`
+		// Warnings: settings of the new config that the running signer cannot
+		// apply (read only at startup). Surfaced, never dropped (#886).
+		Warnings []string `json:"warnings"`
 	}
 	if err := json.Unmarshal(rb, &result); err != nil {
 		return 0, fmt.Errorf("parse response: %w", err)
+	}
+	for _, w := range result.Warnings {
+		fmt.Fprintf(os.Stderr, "warning: %s\n", w)
 	}
 	return result.Hosts, nil
 }
