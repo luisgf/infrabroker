@@ -748,7 +748,12 @@ reached first.
 Three limits apply to a command, in the order it meets them:
 
 1. The broker accepts at most **65,536 bytes** (64 KiB, `MaxInputLen`) per
-   command, whatever it is made of.
+   command, whatever it is made of. The exception is `serve-http`: its
+   `POST /v1/ssh_run` caps the whole JSON body at 64 KiB and answers a larger
+   one with a bare `400 invalid request`, so the longest command it takes
+   depends on how the client escapes it (about 10.9 KiB when the command is
+   all `<`, `>`, `&` written as `\u003c`-style escapes). The MCP frontends
+   are not affected.
 2. The request that carries it to the signer (`POST /v1/sign`, direct or through
    the control plane) is capped at **458,752 bytes** (448 KiB), derived from
    the first limit: Go's JSON encoder writes `<`, `>`, `&`, control characters

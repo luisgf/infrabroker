@@ -1,12 +1,26 @@
 # Handoff: infrabroker — broker de acceso a infraestructura para agentes de IA
 
 > Documento de traspaso para retomar la sesión de desarrollo. Última
-> actualización: 2026-11-18 (v3.2.0: quinta pasada de auditoría — shell_parse
-> como allowlist fail-closed, identidad por petición en MCP-HTTP, tooling de
-> root sin operar por ruta en dirs de servicio, integridad del audit log;
-> `context_claim` y guía ASP).
+> actualización: 2026-12-06 (v3.3.0: endurecimiento post-cuántico #862 —
+> intercambio de claves ML-KEM exigido en TLS interno y auditable/exigible en
+> SSH y Kubernetes, sobres sealed-exec v2 y checkpoints de auditoría híbridos
+> Ed25519 + ML-DSA; flock de instancia única).
 >
 > Estado reciente:
+> - **v3.3.0** (minor): **post-cuántico (#862)**. Los clientes TLS internos
+>   solo ofrecen híbridos ML-KEM (#865); `ssh_kex` / `tls_kex` en el audit y
+>   `require_pq_kex` por host y por clúster (#864, #877); aviso por llamante
+>   con kex clásico y `require_pq_tls` por servidor, en caliente en el signer
+>   (#878, #886). Firmas híbridas opt-in: sobre sealed-exec v2 con ML-DSA-44
+>   (#867) y checkpoints del audit log con ML-DSA-65 y cadencia temporal
+>   verificable (#866, #884). Además: flock de instancia única (#859, #860 —
+>   dos sesiones MCP stdio sobre el mismo `audit_log` dejan a la segunda sin
+>   herramientas), límite de `/v1/sign` a 448 KiB (#885), Go 1.27.4 (#863).
+>   Probado en laboratorio con OpenSSH 10.0/9.2 y k3s 1.35/1.30, directo y a
+>   través del control plane. **Pendiente:** PQ SSH CA (#868, bloqueado
+>   upstream), ML-DSA en la PKI interna, `serve-mcp-http` con OIDC y saltos
+>   por bastión sin probar extremo a extremo, y
+>   `POST /v1/ssh_run` conserva su límite de 64 KiB de cuerpo.
 > - **v3.2.0** (minor): **audit #800–#843** (quinta pasada, más las cuatro
 >   fusionadas desde v3.1.3). Lo crítico: **`shell_parse` pasa a ser una
 >   allowlist fail-closed de construcciones de shell** (#820: `case $(( '$(cmd)'
