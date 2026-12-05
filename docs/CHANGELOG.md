@@ -98,6 +98,12 @@
   there made the signer reject every token.
 
 ### Internal
+- **Toolchain to Go 1.27.4 (#863)** — `go` directive 1.26.11 -> 1.27.4
+  (single-sourced into every workflow). Prerequisite for the ML-DSA work:
+  `crypto/mldsa`, ML-DSA in `crypto/x509`/`crypto/tls` and
+  `golang.org/x/crypto/ssh` ML-DSA (built only under `go1.27`; v0.58.0 already
+  ships it, so no dependency bump was needed). No code changes; the TLS and
+  SSH key-exchange tests that pin the post-quantum defaults pass unchanged.
 - **SSH test certificates carry a principal** — the `internal/ssh` test
   helper signed a user certificate with no principals, which
   `golang.org/x/crypto` v0.59 now refuses to sign. Production signing already
