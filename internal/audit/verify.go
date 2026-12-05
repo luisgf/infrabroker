@@ -44,7 +44,7 @@ func isBlankLine(b []byte) bool { return len(bytes.TrimSpace(b)) == 0 }
 // value is accepted and continuity is verified from there. Each problem is
 // reported through reportf; returns (entries read, errors).
 func Verify(r io.Reader, pub ed25519.PublicKey, reportf func(format string, args ...any)) (total, errs int) {
-	total, _, errs = verify(r, pub, reportf, nil)
+	total, _, errs = verify(r, pub, reportf, nil, nil)
 	return total, errs
 }
 
@@ -59,14 +59,16 @@ func Verify(r io.Reader, pub ed25519.PublicKey, reportf func(format string, args
 // are skipped; without pub only the next line is, so signature verification is
 // what actually catches content tampering.
 func VerifyEntries(r io.Reader, pub ed25519.PublicKey, reportf func(format string, args ...any)) (ok []Entry, skipped, errs int) {
-	total, malformed, errs := verify(r, pub, reportf, func(e Entry) { ok = append(ok, e) })
+	total, malformed, errs := verify(r, pub, reportf, func(e Entry) { ok = append(ok, e) }, nil)
 	return ok, total + malformed - len(ok), errs
 }
 
 // verify is the shared loop behind Verify and VerifyEntries. keep (optional) is
-// called with every entry that passed all checks. total counts parsed entries,
-// malformed the lines that did not parse.
-func verify(r io.Reader, pub ed25519.PublicKey, reportf func(format string, args ...any), keep func(Entry)) (total, malformed, errs int) {
+// called with every entry that passed all checks. observe (optional) is called
+// with the seq and line hash of every parsed entry, in order: the checkpoint
+// verifier uses it to place checkpoints on the chain. total counts parsed
+// entries, malformed the lines that did not parse.
+func verify(r io.Reader, pub ed25519.PublicKey, reportf func(format string, args ...any), keep func(Entry), observe func(seq uint64, hash string)) (total, malformed, errs int) {
 	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, readerBufferSize), readerBufferSize)
 
@@ -128,6 +130,9 @@ func verify(r io.Reader, pub ed25519.PublicKey, reportf func(format string, args
 		prevHash = hex.EncodeToString(sum[:])
 		prevSeq = e.Seq
 		first = false
+		if observe != nil {
+			observe(e.Seq, prevHash)
+		}
 	}
 	if err := sc.Err(); err != nil {
 		reportf("read error: %v", err)
@@ -195,6 +200,12 @@ func VerifyEntry(e Entry, pub ed25519.PublicKey) error {
 // single-file verification cannot deliver (it accepts the first prev_hash as an
 // unchecked seed).
 func VerifySegments(logPath string, pub ed25519.PublicKey, reportf func(string, ...any)) (total, errs int) {
+	return verifySegments(logPath, pub, reportf, nil)
+}
+
+// verifySegments is VerifySegments with an optional per-line observer (see
+// verify), called with the segment path, for the checkpoint verifier.
+func verifySegments(logPath string, pub ed25519.PublicKey, reportf func(string, ...any), observe func(seg string, seq uint64, hash string)) (total, errs int) {
 	segments, err := discoverSegments(logPath)
 	if err != nil {
 		reportf("discovering audit segments: %v", err)
@@ -212,9 +223,13 @@ func VerifySegments(logPath string, pub ed25519.PublicKey, reportf func(string, 
 			errs++
 			continue
 		}
-		t, e := Verify(f, pub, func(format string, args ...any) {
+		var obs func(uint64, string)
+		if observe != nil {
+			obs = func(seq uint64, hash string) { observe(seg, seq, hash) }
+		}
+		t, _, e := verify(f, pub, func(format string, args ...any) {
 			reportf(seg+": "+format, args...)
-		})
+		}, nil, obs)
 		f.Close()
 		total += t
 		errs += e

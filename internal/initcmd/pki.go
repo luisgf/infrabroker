@@ -14,6 +14,8 @@ import (
 	"time"
 
 	"golang.org/x/crypto/ssh"
+
+	"github.com/luisgf/infrabroker/internal/pqsig"
 )
 
 // certValidity is the lifetime of every generated mTLS certificate. Long, because
@@ -28,7 +30,7 @@ const brokerCN = "broker-local"
 
 // generatePKI writes the full local PKI into pkiDir: the SSH CA (that signs host
 // certificates), the shared mTLS CA and the signer/broker leaf certs for the
-// broker↔signer link, and the two per-service audit seeds. All pure Go — no
+// broker↔signer link, and the per-service audit seeds (Ed25519 and ML-DSA-65). All pure Go — no
 // ssh-keygen/openssl.
 func generatePKI(pkiDir string) error {
 	if err := generateSSHCA(pkiDir); err != nil {
@@ -42,7 +44,23 @@ func generatePKI(pkiDir string) error {
 			return fmt.Errorf("audit seed %s: %w", seed, err)
 		}
 	}
+	// ML-DSA-65 seeds for the hybrid audit checkpoints (audit_pq_key, #866).
+	for _, seed := range []string{"signer_audit_pq.seed", "audit_pq.seed"} {
+		if err := generateAuditPQSeed(filepath.Join(pkiDir, seed)); err != nil {
+			return fmt.Errorf("audit PQ seed %s: %w", seed, err)
+		}
+	}
 	return nil
+}
+
+// generateAuditPQSeed writes a raw 32-byte ML-DSA-65 seed, owner-only like the
+// Ed25519 audit seed.
+func generateAuditPQSeed(path string) error {
+	seed := make([]byte, pqsig.SeedSize)
+	if _, err := rand.Read(seed); err != nil {
+		return err
+	}
+	return writeSecret(path, seed)
 }
 
 // generateSSHCA writes the SSH certificate authority: ssh_ca (Ed25519 private key

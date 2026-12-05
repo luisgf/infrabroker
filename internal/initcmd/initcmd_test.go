@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/luisgf/infrabroker/internal/audit"
 	"github.com/luisgf/infrabroker/internal/broker"
 	"github.com/luisgf/infrabroker/internal/ca"
 	"github.com/luisgf/infrabroker/internal/signer"
@@ -81,6 +82,16 @@ func TestGenerateProducesLoadableArtifacts(t *testing.T) {
 			t.Errorf("%s is %d bytes, want >= %d", s, len(b), ed25519.SeedSize)
 		}
 	}
+	// The audit_pq_key seeds load as ML-DSA-65 keys and are owner-only (#866).
+	for _, s := range []string{"signer_audit_pq.seed", "audit_pq.seed"} {
+		p := filepath.Join(pki, s)
+		if _, err := audit.LoadCheckpointKey(p); err != nil {
+			t.Errorf("%s: %v", s, err)
+		}
+		if fi, err := os.Stat(p); err != nil || fi.Mode().Perm() != 0o600 {
+			t.Errorf("%s: mode %v (err %v), want 0600", s, fi.Mode().Perm(), err)
+		}
+	}
 
 	// The signer's hosts + default-deny policy compile through the real validator.
 	var sc struct {
@@ -120,6 +131,7 @@ func TestGeneratedConfigPathsAreAbsolute(t *testing.T) {
 		CAKey      string `json:"ca_key"`
 		AuditLog   string `json:"audit_log"`
 		AuditKey   string `json:"audit_key"`
+		AuditPQKey string `json:"audit_pq_key"`
 	}
 	readJSON(t, filepath.Join(dir, "signer.json"), &signerPaths)
 
@@ -129,23 +141,26 @@ func TestGeneratedConfigPathsAreAbsolute(t *testing.T) {
 			ClientKey  string `json:"client_key"`
 			CA         string `json:"ca"`
 		} `json:"signer"`
-		AuditLog string `json:"audit_log"`
-		AuditKey string `json:"audit_key"`
+		AuditLog   string `json:"audit_log"`
+		AuditKey   string `json:"audit_key"`
+		AuditPQKey string `json:"audit_pq_key"`
 	}
 	readJSON(t, filepath.Join(dir, "config.json"), &brokerPaths)
 
 	// These are files init actually creates now (PKI + audit seeds): assert both
 	// absolute and present.
 	paths := map[string]string{
-		"signer.server_cert": signerPaths.ServerCert,
-		"signer.server_key":  signerPaths.ServerKey,
-		"signer.client_ca":   signerPaths.ClientCA,
-		"signer.ca_key":      signerPaths.CAKey,
-		"signer.audit_key":   signerPaths.AuditKey,
-		"broker.client_cert": brokerPaths.Signer.ClientCert,
-		"broker.client_key":  brokerPaths.Signer.ClientKey,
-		"broker.ca":          brokerPaths.Signer.CA,
-		"broker.audit_key":   brokerPaths.AuditKey,
+		"signer.server_cert":  signerPaths.ServerCert,
+		"signer.server_key":   signerPaths.ServerKey,
+		"signer.client_ca":    signerPaths.ClientCA,
+		"signer.ca_key":       signerPaths.CAKey,
+		"signer.audit_key":    signerPaths.AuditKey,
+		"signer.audit_pq_key": signerPaths.AuditPQKey,
+		"broker.client_cert":  brokerPaths.Signer.ClientCert,
+		"broker.client_key":   brokerPaths.Signer.ClientKey,
+		"broker.ca":           brokerPaths.Signer.CA,
+		"broker.audit_key":    brokerPaths.AuditKey,
+		"broker.audit_pq_key": brokerPaths.AuditPQKey,
 	}
 	for field, p := range paths {
 		if !filepath.IsAbs(p) {

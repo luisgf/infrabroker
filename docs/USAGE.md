@@ -886,6 +886,17 @@ broker-ctl audit verify --log signer_audit.log --key pki/signer_audit.seed
 # OK: 1234 entries, chain intact, all signatures valid
 ```
 
+With `audit_pq_key` configured, also verify the hybrid Ed25519 + ML-DSA-65
+checkpoints (`<log>.checkpoints`) and see which records are post-quantum
+protected ([OPERATIONS.md](OPERATIONS.md#post-quantum-audit-checkpoints-audit_pq_key)):
+
+```bash
+broker-ctl audit verify --log audit.log --all --key pki/audit.seed --pq-key pki/audit_pq.seed
+# OK: 1234 entries, chain intact across all rotated segments, all signatures valid
+# PQ: 3 valid hybrid checkpoint(s) (Ed25519 + ML-DSA-65); records up to seq 1200 of audit.log (checkpoint signed 2026-12-05T10:00:00Z) are post-quantum protected
+# PQ: the 34 record(s) after seq 1200 rest on Ed25519 alone until the next checkpoint
+```
+
 If tampering is detected, `verify` exits with code 1 and prints the affected
 sequence number(s):
 

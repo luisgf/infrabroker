@@ -92,6 +92,19 @@ type Config struct {
 	AuditLog string `json:"audit_log"`
 	AuditKey string `json:"audit_key"` // Ed25519 seed (>=32 bytes)
 
+	// AuditPQKey: optional path to a 32-byte ML-DSA-65 seed (`init` writes
+	// pki/audit_pq.seed). When set, the audit log gets periodic hybrid
+	// checkpoints over its chain head, signed with BOTH the Ed25519 audit_key and
+	// this key, in `<audit_log>.checkpoints`, so a future forger of Ed25519 cannot
+	// rewrite checkpointed history (#866). Empty = Ed25519 only, as before.
+	// Read at startup.
+	AuditPQKey string `json:"audit_pq_key,omitempty"`
+	// AuditCheckpointEntries: records between two checkpoints (default 1000).
+	AuditCheckpointEntries int `json:"audit_checkpoint_entries,omitempty"`
+	// AuditCheckpointSeconds: a checkpoint is also written this often while
+	// records keep arriving (default 900 = 15 min).
+	AuditCheckpointSeconds int `json:"audit_checkpoint_seconds,omitempty"`
+
 	// AuditFailMode governs what happens when the audit log cannot be written.
 	// "closed" (default): the audited action (ssh_execute, session open/exec, file
 	// transfer, k8s action) is denied with "audit unavailable" — the result is
@@ -681,6 +694,10 @@ func openAuditLog(cfg *Config) (*audit.Log, *redact.Redactor, error) {
 	// interleaving its own seq/prev_hash into this chain.
 	al, err := audit.Open(cfg.AuditLog, ed25519.NewKeyFromSeed(seed[:ed25519.SeedSize]))
 	if err != nil {
+		return nil, nil, err
+	}
+	if err := al.ConfigureCheckpoints("broker", cfg.AuditPQKey, cfg.AuditCheckpointEntries, cfg.AuditCheckpointSeconds); err != nil {
+		al.Close() // release the single-writer lock with the handle
 		return nil, nil, err
 	}
 	var redactor *redact.Redactor

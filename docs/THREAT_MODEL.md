@@ -168,8 +168,13 @@ without it. A compromised broker or control plane cannot forge certificates.
   truncating the active file and restarting does not re-anchor to genesis either
   (the chain is re-seeded from the newest rotated segment, #279), so `verify
   --all --key` reports no error. Anyone with write access to the log directory
-  (the seed is not needed) can do this; see gap #14. Three logs (signer, broker,
-  sshd) correlate by cert `serial`.
+  (the seed is not needed) can do this; see gap #14. With `audit_pq_key`
+  (opt-in, #866) the chain head is also signed periodically with a **hybrid
+  Ed25519 + ML-DSA-65 checkpoint** in a sidecar (`<log>.checkpoints`), so a
+  future forger of Ed25519 cannot rewrite checkpointed records without
+  `verify --pq-key` failing; the records after the newest checkpoint rest on
+  Ed25519 alone (gap #15). Three logs (signer, broker, sshd) correlate by cert
+  `serial`.
 
 ---
 
@@ -700,6 +705,12 @@ newest rotated segment(s) together with the active file all verify clean.
   and compare the last `seq`/`prev_hash` of the shipped copy against the local
   log. A shipper can itself drop or delay records (see the Log-shipper row of the
   trust table), so the local file alone is never proof of completeness.
+- **Post-quantum checkpoints do not close this.** With `audit_pq_key` (gap #15),
+  truncating the log below a checkpoint is detected (the checkpoint then matches
+  no record), but the checkpoint sidecar lives in the same directory: truncating
+  the log and the sidecar together back to an earlier checkpoint still verifies
+  clean, and a future forger of Ed25519 could then append up to `every` forged
+  records after that checkpoint.
 - **Future work (not a commitment):** a head anchor stored outside the log
   directory.
 
@@ -758,14 +769,50 @@ hosts that opt into v2:
 | SSH CA (user certificates) | Ed25519 / ECDSA / RSA | certificate ≤ 15 min, but the CA key is long-lived and trusted by every host |
 | Sealed-exec envelope | v1: Ed25519; v2 (opt-in per host): Ed25519 **and** ML-DSA-44 | 30 s by default, 5 min at most |
 | Internal PKI (`init`) | Ed25519 X.509 | the life of the deployment's certificates |
-| Audit log | Ed25519 per record + SHA-256 chain | **years**: the log is evidence |
+| Audit log | Ed25519 per record + SHA-256 chain; opt-in hybrid Ed25519 + ML-DSA-65 checkpoints over the chain head (`audit_pq_key`) | **years**: the log is evidence |
 | OIDC tokens | the IdP's keys | outside our control |
 
 - **Audit log:** the one long-lived signature. An attacker who can forge
   Ed25519 can re-sign a rewritten suffix of the chain; the SHA-256 chaining
-  does not stop that. Planned: hybrid Ed25519 + ML-DSA checkpoints over the
-  chain head (#866). Shipping the log off-host to WORM storage (gap #14)
-  already protects past records against a later forger.
+  does not stop that. **Mitigated, opt-in (#866):** with `audit_pq_key` set,
+  each service writes hybrid checkpoints to `<log>.checkpoints`: the chain
+  head (`seq` and the SHA-256 of that record's line) signed with both the
+  Ed25519 audit key and an ML-DSA-65 key, valid only if both verify, at
+  startup, every `audit_checkpoint_entries` records (1000), every
+  `audit_checkpoint_seconds` of activity (900), on rotation and on shutdown.
+  The hash chain makes one checkpoint commit to every earlier record, so only
+  checkpoints carry the 3.3 KB ML-DSA signature. Against a forger of Ed25519
+  who cannot forge ML-DSA, `broker-ctl audit verify --pq-key`:
+
+    - **detects** a rewrite of any checkpointed record (its checkpoint then
+      matches no record), and the removal of the checkpoints that would
+      reveal it: every checkpoint states the most records the writer lets
+      pass before the next (`every`, under both signatures), so stripping
+      them leaves a longer run than promised, a rotated segment that does not
+      end on a checkpoint (`--all`), or no checkpoint at all, and each of
+      these fails. The exception is truncation: a forger who cuts the log and
+      its sidecar back to an earlier checkpoint and then writes at most
+      `every` forged records after it is not detected locally (the gap #14
+      residual, plus a forged tail); only the off-host copy shows it;
+    - **does not protect** the records after the newest checkpoint (at most
+      `every` records or one `audit_checkpoint_seconds` of activity on a
+      healthy writer): they rest on Ed25519 alone, and the output says so,
+      with the last PQ-protected `seq`. A record is protected from the moment
+      a checkpoint covers it, not from when it is written: a forger who acts
+      inside that window, or rewrites a crash tail before the restart
+      checkpoints it, is not detected;
+    - cannot tell a log that predates `audit_pq_key` from one whose
+      checkpoints were all stripped, so with `--pq-key` a log without a valid
+      checkpoint **fails**; verify such logs without it. Enabling the key on
+      an existing log checkpoints its whole history at the next start.
+
+    The checkpoints sit next to the log, so the tail-truncation residual of
+    gap #14 is unchanged. An attacker who cannot forge Ed25519 gains nothing:
+    deleting or editing the sidecar can only lower the reported coverage or
+    make `--pq-key` fail, never rewrite a record. Without `audit_pq_key`
+    nothing changes, and each service logs that its audit log is
+    Ed25519-only. Shipping the log and its sidecars off-host to WORM storage
+    (gap #14) still protects past records against a later forger.
 - **SSH CA:** a forger with the CA key could mint certificates for any
   principal. The 15-minute cap does not help here: it bounds a leaked
   certificate, not a broken CA key. A post-quantum CA is **blocked upstream**:
@@ -812,7 +859,7 @@ hosts that opt into v2:
 | Compromised agent, Kubernetes actions | **Partial** — layer-A default-deny action policy + approval; layer-B is the SA's RBAC (a bound token grants the SA's whole RBAC for its TTL, not one call — gap #10) |
 | Audit-log tail truncation by a writer of the log directory | **Accepted residual** — interior tampering is detected, newest-record loss is not; ship off-host and compare (gap #14) |
 | Recorded traffic decrypted later by a quantum adversary | **Mitigated** on internal TLS; **partial** on SSH (needs OpenSSH ≥ 9.9 on the host, enforceable with `require_pq_kex`), on Kubernetes (needs an API server built with Go ≥ 1.24, enforceable per cluster with `require_pq_kex`) and on TLS with third-party clients (gap #15; observable per caller, enforceable with `require_pq_tls`) |
-| Signatures forged by a quantum adversary | **Open** — all signatures are classical except sealed-exec envelopes on hosts that opt into v2 and refuse v1; the audit log is the long-lived one, the SSH CA is blocked upstream (gap #15) |
+| Signatures forged by a quantum adversary | **Partial** — the audit log, the long-lived one, gets opt-in hybrid Ed25519 + ML-DSA-65 checkpoints (`audit_pq_key`) that protect every record up to the newest checkpoint; sealed-exec envelopes are hybrid on hosts that opt into v2 and refuse v1; the other signatures are classical, the SSH CA is blocked upstream (gap #15) |
 | Signer/operator compromise | **Out of scope** — trusted root |
 
 The credential-custody story is strong and complete. The action-control story is
